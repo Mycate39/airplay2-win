@@ -25,6 +25,15 @@ public sealed class ReceiverSettings
     /// <summary>Forcer une interface réseau (nom ou index). Vide = choix automatique.</summary>
     public string? Interface { get; set; }
 
+    /// <summary>Identifiant WASAPI du périphérique de sortie. Vide = périphérique par défaut.</summary>
+    public string? OutputDeviceId { get; set; }
+
+    /// <summary>
+    /// Plage (dB) sur laquelle le curseur de volume iOS est réparti. 30 par défaut ;
+    /// 20 = plus fort à mi-course ; 0 = ignorer le volume AirPlay (toujours plein volume).
+    /// </summary>
+    public double VolumeRangeDb { get; set; } = 30;
+
     /// <summary>Volume initial proposé à iOS, en dB AirPlay (-30..0, -144 = muet).</summary>
     public double InitialVolume { get; set; } = -15.0;
 }

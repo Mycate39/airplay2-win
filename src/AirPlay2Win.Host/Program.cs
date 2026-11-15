@@ -4,7 +4,7 @@ using AirPlay2Win.Core.Logging;
 using AirPlay2Win.Core.Network;
 
 // Hôte console utilisé pendant les jalons 1 à 4 (l'application de la zone de notification arrive au jalon 5).
-// Usage : AirPlay2Win.Host [--name "Nom"] [--interface "Wi-Fi"] [--trace]
+// Usage : AirPlay2Win.Host [--name "Nom"] [--interface "Wi-Fi"] [--trace] [--volume-range 30]
 
 var settings = new ReceiverSettings();
 for (var i = 0; i < args.Length; i++)
@@ -14,8 +14,10 @@ for (var i = 0; i < args.Length; i++)
         case "--name" when i + 1 < args.Length: settings.Name = args[++i]; break;
         case "--interface" when i + 1 < args.Length: settings.Interface = args[++i]; break;
         case "--trace": Log.MinimumLevel = LogLevel.Trace; break;
+        case "--volume-range" when i + 1 < args.Length:
+            settings.VolumeRangeDb = double.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
         case "--help" or "-h":
-            Console.WriteLine("AirPlay2Win.Host [--name \"Nom\"] [--interface \"Wi-Fi\"] [--trace]");
+            Console.WriteLine("AirPlay2Win.Host [--name \"Nom\"] [--interface \"Wi-Fi\"] [--trace] [--volume-range 30]");
             return 0;
     }
 }

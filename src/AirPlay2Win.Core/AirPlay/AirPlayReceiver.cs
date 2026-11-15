@@ -1,3 +1,4 @@
+using AirPlay2Win.Core.Audio;
 using AirPlay2Win.Core.Config;
 using AirPlay2Win.Core.Crypto;
 using AirPlay2Win.Core.Logging;
@@ -31,6 +32,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         _identity = identity;
         _iface = iface;
         _ports = new PortAllocator(settings.DynamicPortFirst, settings.DynamicPortLast);
+        _volume = settings.InitialVolume;
     }
 
     /// <summary>Nom d'instance mDNS (les points casseraient le nom DNS).</summary>
@@ -44,6 +46,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         Log.Info("recepteur", $"Démarrage de « {_settings.Name} » — deviceid {_identity.DeviceId}, " +
                               $"features {AirPlayFeatures.ToTxt(_features)}, pk {_identity.PublicKeyHex}");
 
+        if (advertise) MfAudioDecoder.LogAvailability();
         _server = new RtspServer(_settings.RtspPort, HandleAsync, $"AirTunes/{_settings.SourceVersion}");
         _server.Start();
         if (!advertise) return;
@@ -65,7 +68,11 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         public byte[]? SharedSecret;
         public EventChannel? Events;
         public Guid? GroupId;
+        public readonly List<AudioStream> Streams = new();
     }
+
+    /// <summary>Volume AirPlay courant (dB, -30..0, -144 = muet), commun à toutes les sessions.</summary>
+    private double _volume;
 
     private static Session SessionOf(RtspConnection conn) => (Session)(conn.Session ??= new Session());
 
@@ -88,8 +95,10 @@ public sealed class AirPlayReceiver : IAsyncDisposable
             ("SETPEERS" or "SETPEERSX", _) => HandleSetPeers(conn, req),
             ("GET_PARAMETER", _) => HandleGetParameter(conn, req),
             ("SET_PARAMETER", _) => HandleSetParameter(conn, req),
-            ("SETRATEANCHORTIME" or "SETRATEANCHORTI", _) => LoggedPlist(conn, req, "ancre de temps (utilisée au jalon 3)"),
-            ("FLUSHBUFFERED" or "FLUSH" or "SETRATE" or "RECORD", _) => LoggedPlist(conn, req, "accepté, audio au jalon 3"),
+            ("SETRATEANCHORTIME" or "SETRATEANCHORTI", _) => HandleSetRateAnchorTime(conn, req),
+            ("FLUSHBUFFERED", _) => HandleFlushBuffered(conn, req),
+            ("FLUSH", _) => HandleFlush(conn, req),
+            ("SETRATE" or "RECORD", _) => LoggedPlist(conn, req, "accepté"),
             ("TEARDOWN", _) => await HandleTeardownAsync(conn, req),
             _ => NotYetImplemented(conn, req),
         };
@@ -125,11 +134,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         Log.Debug(conn.Tag, $"SETUP plist : {BinaryPlist.ToDebugString(MaskSecrets(plist))}");
 
         if (plist.TryGetValue("streams", out var streams))
-        {
-            // SETUP n°2 : description des flux audio (shk, ct, audioFormat…). Traité au jalon 3.
-            Log.Warn(conn.Tag, $"SETUP n°2 (flux audio) reçu, à traiter au jalon 3 : {BinaryPlist.ToDebugString(MaskSecrets(streams))}");
-            return RtspResponse.WithStatus(501);
-        }
+            return await HandleSetupStreamsAsync(conn, session, streams as List<object?>);
 
         // SETUP n°1 : session, horloge, groupe.
         var timing = plist.GetValueOrDefault("timingProtocol") as string ?? "?";
@@ -168,6 +173,112 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         return RtspResponse.Ok().WithPlist(response);
     }
 
+    /// <summary>SETUP n°2 : création des flux audio décrits dans « streams ».</summary>
+    private async Task<RtspResponse> HandleSetupStreamsAsync(RtspConnection conn, Session session, List<object?>? streams)
+    {
+        if (streams is not { Count: > 0 })
+        {
+            Log.Warn(conn.Tag, "SETUP n°2 : tableau streams vide");
+            return RtspResponse.WithStatus(400);
+        }
+
+        var responses = new List<object?>();
+        foreach (var item in streams)
+        {
+            if (item is not Dictionary<string, object?> s) continue;
+            var type = (int)(s.GetValueOrDefault("type") as long? ?? 0);
+
+            if (type == 130)
+            {
+                Log.Info(conn.Tag, "SETUP flux 130 (télécommande) : accepté sans traitement");
+                responses.Add(new Dictionary<string, object?> { ["type"] = 130L });
+                continue;
+            }
+            if (s.GetValueOrDefault("shk") is not byte[] shk || shk.Length != 32)
+            {
+                Log.Warn(conn.Tag, "SETUP n°2 : pas de clé shk de 32 octets");
+                return RtspResponse.WithStatus(400);
+            }
+
+            var audioFormat = s.GetValueOrDefault("audioFormat") as long? ?? 0;
+            var ct = (int)(s.GetValueOrDefault("ct") as long? ?? 0);
+            var sr = (int)(s.GetValueOrDefault("sr") as long? ?? (audioFormat is 0x800000 or 0x200000 ? 48000 : 44100));
+            var spf = (int)(s.GetValueOrDefault("spf") as long? ?? (ct == StreamFormat.CtAac ? 1024 : 352));
+            var format = new StreamFormat(type, ct, audioFormat, sr, spf);
+            Log.Info(conn.Tag, $"SETUP n°2 : flux {format.Describe()}, latence {s.GetValueOrDefault("latencyMin")}–{s.GetValueOrDefault("latencyMax")} échantillons");
+
+            foreach (var old in session.Streams) await DisposeStreamAsync(conn, old);
+            session.Streams.Clear();
+
+            AudioStream stream;
+            try
+            {
+                stream = type switch
+                {
+                    StreamFormat.TypeRealtime => new RealtimeAudioStream(conn.Tag, format, shk, _ports, _settings.OutputDeviceId, _volume, _settings.VolumeRangeDb),
+                    StreamFormat.TypeBuffered => new BufferedAudioStream(conn.Tag, format, shk, _ports, _settings.OutputDeviceId, _volume, _settings.VolumeRangeDb),
+                    _ => throw new NotSupportedException($"type de flux {type}"),
+                };
+            }
+            catch (Exception ex)
+            {
+                Log.Error(conn.Tag, $"Impossible de créer le flux {format.Describe()}", ex);
+                return RtspResponse.WithStatus(453);
+            }
+
+            session.Streams.Add(stream);
+            conn.Resources.Add(stream);
+
+            var r = new Dictionary<string, object?>
+            {
+                ["type"] = (long)type,
+                ["dataPort"] = (long)stream.DataPort,
+                ["controlPort"] = (long)stream.ControlPort,
+            };
+            if (type == StreamFormat.TypeBuffered) r["audioBufferSize"] = (long)BufferedAudioStream.AudioBufferSize;
+            responses.Add(r);
+            Log.Info(conn.Tag, $"SETUP n°2 → dataPort {stream.DataPort}, controlPort {stream.ControlPort}");
+        }
+        return RtspResponse.Ok().WithPlist(new Dictionary<string, object?> { ["streams"] = responses });
+    }
+
+    private static async Task DisposeStreamAsync(RtspConnection conn, AudioStream stream)
+    {
+        conn.Resources.Remove(stream);
+        await stream.DisposeAsync();
+    }
+
+    private static RtspResponse HandleSetRateAnchorTime(RtspConnection conn, RtspRequest req)
+    {
+        if (req.ReadPlist() is not Dictionary<string, object?> p) return RtspResponse.Ok();
+        var rate = p.GetValueOrDefault("rate") as long? ?? 0;
+        var rtpTime = p.GetValueOrDefault("rtpTime") as long?;
+        Log.Info(conn.Tag, $"SETRATEANCHORTIME rate={rate} rtpTime={rtpTime} networkTime={p.GetValueOrDefault("networkTimeSecs")}.{p.GetValueOrDefault("networkTimeFrac")} " +
+                           $"timeline={p.GetValueOrDefault("networkTimeTimelineID")}");
+        foreach (var s in SessionOf(conn).Streams)
+        {
+            if ((rate & 1) == 1 && rtpTime is { } t) s.Player.StartAt((uint)t);
+            else if ((rate & 1) == 0) s.Player.Pause();
+        }
+        return RtspResponse.Ok();
+    }
+
+    private static RtspResponse HandleFlushBuffered(RtspConnection conn, RtspRequest req)
+    {
+        var p = req.ReadPlist() as Dictionary<string, object?>;
+        Log.Info(conn.Tag, $"FLUSHBUFFERED {BinaryPlist.ToDebugString(p)}");
+        if (p?.GetValueOrDefault("flushUntilTS") is long until)
+            foreach (var s in SessionOf(conn).Streams) s.Player.FlushUntil((uint)until);
+        return RtspResponse.Ok();
+    }
+
+    private static RtspResponse HandleFlush(RtspConnection conn, RtspRequest req)
+    {
+        Log.Info(conn.Tag, $"FLUSH {req.Header("RTP-Info") ?? ""}");
+        foreach (var s in SessionOf(conn).Streams) s.Player.Clear();
+        return RtspResponse.Ok();
+    }
+
     private static RtspResponse HandleSetPeers(RtspConnection conn, RtspRequest req)
     {
         var peers = req.ReadPlist();
@@ -181,14 +292,24 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         Log.Debug(conn.Tag, $"GET_PARAMETER « {text} »");
         if (text == "volume")
             return RtspResponse.Ok().WithBody(System.Text.Encoding.ASCII.GetBytes(
-                $"volume: {_settings.InitialVolume.ToString("F6", System.Globalization.CultureInfo.InvariantCulture)}\r\n"), "text/parameters");
+                $"volume: {_volume.ToString("F6", System.Globalization.CultureInfo.InvariantCulture)}\r\n"), "text/parameters");
         return RtspResponse.Ok();
     }
 
-    private static RtspResponse HandleSetParameter(RtspConnection conn, RtspRequest req)
+    private RtspResponse HandleSetParameter(RtspConnection conn, RtspRequest req)
     {
         if (req.Header("Content-Type") == "text/parameters")
-            Log.Info(conn.Tag, $"SET_PARAMETER « {System.Text.Encoding.UTF8.GetString(req.Body).Trim()} »");
+        {
+            var text = System.Text.Encoding.UTF8.GetString(req.Body).Trim();
+            Log.Info(conn.Tag, $"SET_PARAMETER « {text} »");
+            if (text.StartsWith("volume:", StringComparison.OrdinalIgnoreCase) &&
+                double.TryParse(text["volume:".Length..].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v))
+            {
+                _volume = v;
+                foreach (var s in SessionOf(conn).Streams) s.Player.SetVolume(v);
+                Log.Info(conn.Tag, $"Volume {v:F1} dB AirPlay → gain {AudioPlayer.GainFromAirPlayVolume(v, _settings.VolumeRangeDb):F3}");
+            }
+        }
         else
             Log.Debug(conn.Tag, $"SET_PARAMETER {req.Header("Content-Type")} ({req.Body.Length} octets)");
         return RtspResponse.Ok();
@@ -200,6 +321,8 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         Log.Info(conn.Tag, $"TEARDOWN {BinaryPlist.ToDebugString(plist)}");
         var session = SessionOf(conn);
         var onlyStreams = plist is Dictionary<string, object?> d && d.ContainsKey("streams");
+        foreach (var s in session.Streams) await DisposeStreamAsync(conn, s);
+        session.Streams.Clear();
         if (!onlyStreams && session.Events is not null)
         {
             conn.Resources.Remove(session.Events);
@@ -282,7 +405,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
             ["model"] = _settings.Model,
             ["pk"] = _identity.Ed25519PublicKey,
             ["senderAddress"] = conn is null ? "" : $"{conn.Remote.Address}:{conn.Remote.Port}",
-            ["initialVolume"] = _settings.InitialVolume,
+            ["initialVolume"] = _volume,
             ["vv"] = 0,
             ["volumeControlType"] = 3,
             ["supportedFormats"] = new Dictionary<string, object?>

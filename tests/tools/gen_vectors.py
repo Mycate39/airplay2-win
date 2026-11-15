@@ -43,3 +43,10 @@ m1=b"SETUP rtsp://192.168.1.163/123 RTSP/1.0\r\nCSeq: 5\r\nContent-Length: 0\r\n
 m2=bytes(i%251 for i in range(1500))
 print("FRAMES",frames(cw,[m1,m2]).hex())
 print("REPLY",frames(cr,[b"RTSP/1.0 200 OK\r\nCSeq: 5\r\nContent-Length: 0\r\n\r\n"]).hex())
+# Paquet audio AirPlay 2 : [RTP 12][chiffré][tag 16][nonce 8], AAD = octets 4..11 du RTP, clé = shk
+shk=bytes(range(32))
+rtp=bytes.fromhex('8060')+struct.pack('>HII',1234,0x00ABCDEF,0x11223344)
+payload=bytes((i*7)%256 for i in range(300))
+pnonce=bytes.fromhex('0102030405060708')
+ct=ChaCha20Poly1305(shk).encrypt(b'\0'*4+pnonce,payload,rtp[4:12])
+print("AUDIO_SHK",shk.hex()); print("AUDIO_PACKET",(rtp+ct+pnonce).hex()); print("AUDIO_PAYLOAD",payload.hex())
