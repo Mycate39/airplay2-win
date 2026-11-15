@@ -17,7 +17,7 @@ Le protocole, les licences des références et les risques sont décrits dans [d
 - **shairport-sync** (MIT) : portage autorisé, avec attribution dans `THIRD-PARTY-NOTICES.md`.
 - **nqptp** (GPL v2) : **ne jamais copier de code**, seulement s'inspirer de son comportement.
 - **openairplay/airplay2-receiver** (aucune licence) : **ne jamais copier de code**, lecture seule.
-- Blobs FairPlay `/fp-setup` : ne pas les reprendre sans accord explicite de l'utilisateur.
+- Réponses FairPlay `/fp-setup` : reprises de shairport-sync avec l'accord de l'utilisateur (15/11/2026), **uniquement** dans `FairPlaySetup.cs`. Ne pas en ajouter ailleurs.
 
 ## Méthode
 - Avancer par jalons : 1 visible sur l'iPhone → 2 appairage → 3 son en single-room → 4 groupe synchronisé avec le HomePod (< 20 ms d'écart) → 5 interface et finitions. **Un commit par jalon.**

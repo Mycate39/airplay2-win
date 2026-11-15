@@ -4,6 +4,11 @@
 Le format des annonces mDNS, la valeur des « features », le contenu de `GET /info` et, aux jalons suivants,
 certaines parties du protocole sont adaptés de Shairport Sync (https://github.com/mikebrady/shairport-sync).
 
+**Réponses FairPlay figées** (`src/AirPlay2Win.Core/AirPlay/FairPlaySetup.cs`) : octets repris tels quels de
+`rtsp.c` (`handle_fp_setup`) de Shairport Sync. Ce sont des données issues d'échanges avec des appareils Apple,
+pas du code original : leur statut au regard du droit d'auteur n'est pas clair. Aucun mécanisme FairPlay n'est
+implémenté ni contourné ; ces octets servent seulement à terminer la poignée de main exigée par iOS.
+
 ```
 Copyright (c) 2014–2026 Mike Brady
 Copyright (c) 2011-2013 James Laird

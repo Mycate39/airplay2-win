@@ -80,7 +80,9 @@ public sealed class AirPlayReceiver : IAsyncDisposable
             ("POST", "/feedback") => RtspResponse.Ok(),
             ("POST", "/pair-setup") => HandlePairSetup(conn, req),
             ("POST", "/pair-verify") => Logged(conn, req, 470, "pair-verify demandé : iOS veut un appairage HomeKit complet (pas encore géré)"),
-            ("POST", "/fp-setup") => Logged(conn, req, 501, "⚠ FairPlay /fp-setup demandé par iOS (risque R1 de PROTOCOLE.md)", LogLevel.Warn),
+            ("POST", "/fp-setup") => FairPlaySetup.Respond(req.Body, conn.Tag) is { } fp
+                ? RtspResponse.Ok().WithBody(fp, "application/octet-stream")
+                : Logged(conn, req, 400, "fp-setup non reconnu", LogLevel.Warn),
             ("POST", "/audioMode" or "/command" or "/configure") => Logged(conn, req, 200, "accepté sans traitement"),
             ("SETUP", _) => await HandleSetupAsync(conn, req),
             ("SETPEERS" or "SETPEERSX", _) => HandleSetPeers(conn, req),
