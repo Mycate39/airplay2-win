@@ -1,4 +1,5 @@
 using AirPlay2Win.Core.Config;
+using AirPlay2Win.Core.Crypto;
 using AirPlay2Win.Core.Logging;
 using AirPlay2Win.Core.Mdns;
 using AirPlay2Win.Core.Network;
@@ -9,8 +10,8 @@ namespace AirPlay2Win.Core.AirPlay;
 
 /// <summary>
 /// Point d'entrée du récepteur : annonce mDNS + serveur RTSP + routage des requêtes.
-/// Jalon 1 : visibilité (mDNS, GET /info, OPTIONS). Les autres requêtes sont journalisées
-/// puis refusées (501) en attendant les jalons suivants.
+/// Jalon 1 : visibilité (mDNS, GET /info). Jalon 2 : appairage transient, canal chiffré,
+/// SETUP n°1 et canal d'événements. Le reste est journalisé en attendant les jalons suivants.
 /// </summary>
 public sealed class AirPlayReceiver : IAsyncDisposable
 {
@@ -18,6 +19,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
     private readonly ReceiverIdentity _identity;
     private readonly SelectedInterface _iface;
     private readonly ulong _features = AirPlayFeatures.Default;
+    private readonly PortAllocator _ports;
 
     private RtspServer? _server;
     private MdnsService? _airplayService;
@@ -28,18 +30,23 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         _settings = settings;
         _identity = identity;
         _iface = iface;
+        _ports = new PortAllocator(settings.DynamicPortFirst, settings.DynamicPortLast);
     }
 
     /// <summary>Nom d'instance mDNS (les points casseraient le nom DNS).</summary>
     private string SafeName => _settings.Name.Replace('.', ' ').Trim();
 
-    public async Task StartAsync(CancellationToken ct = default)
+    public async Task StartAsync(CancellationToken ct = default) => await StartAsync(advertise: true, ct);
+
+    /// <param name="advertise">false pour les tests d'intégration (pas d'annonce mDNS).</param>
+    internal async Task StartAsync(bool advertise, CancellationToken ct = default)
     {
         Log.Info("recepteur", $"Démarrage de « {_settings.Name} » — deviceid {_identity.DeviceId}, " +
                               $"features {AirPlayFeatures.ToTxt(_features)}, pk {_identity.PublicKeyHex}");
 
         _server = new RtspServer(_settings.RtspPort, HandleAsync, $"AirTunes/{_settings.SourceVersion}");
         _server.Start();
+        if (!advertise) return;
 
         var port = (ushort)_settings.RtspPort;
         _airplayService = new MdnsService(SafeName, "_airplay._tcp", port, _iface.IPv4, _iface.Index);
@@ -51,19 +58,177 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         Log.Info("recepteur", "Prêt. Ouvre le menu AirPlay de l'iPhone (Centre de contrôle → sortie audio).");
     }
 
-    private Task<RtspResponse> HandleAsync(RtspConnection conn, RtspRequest req)
+    /// <summary>État AirPlay d'une connexion de contrôle.</summary>
+    private sealed class Session
+    {
+        public PairSetup? Pairing;
+        public byte[]? SharedSecret;
+        public EventChannel? Events;
+        public Guid? GroupId;
+    }
+
+    private static Session SessionOf(RtspConnection conn) => (Session)(conn.Session ??= new Session());
+
+    private async Task<RtspResponse> HandleAsync(RtspConnection conn, RtspRequest req)
     {
         if (req.Header("X-Apple-Client-Name") is { } name) conn.ClientName = name;
 
-        var response = (req.Method, req.Path) switch
+        return (req.Method, req.Path) switch
         {
             ("GET", "/info") => HandleGetInfo(conn, req),
             ("OPTIONS", _) => HandleOptions(),
             ("POST", "/feedback") => RtspResponse.Ok(),
+            ("POST", "/pair-setup") => HandlePairSetup(conn, req),
+            ("POST", "/pair-verify") => Logged(conn, req, 470, "pair-verify demandé : iOS veut un appairage HomeKit complet (pas encore géré)"),
+            ("POST", "/fp-setup") => Logged(conn, req, 501, "⚠ FairPlay /fp-setup demandé par iOS (risque R1 de PROTOCOLE.md)", LogLevel.Warn),
+            ("POST", "/audioMode" or "/command" or "/configure") => Logged(conn, req, 200, "accepté sans traitement"),
+            ("SETUP", _) => await HandleSetupAsync(conn, req),
+            ("SETPEERS" or "SETPEERSX", _) => HandleSetPeers(conn, req),
+            ("GET_PARAMETER", _) => HandleGetParameter(conn, req),
+            ("SET_PARAMETER", _) => HandleSetParameter(conn, req),
+            ("SETRATEANCHORTIME" or "SETRATEANCHORTI", _) => LoggedPlist(conn, req, "ancre de temps (utilisée au jalon 3)"),
+            ("FLUSHBUFFERED" or "FLUSH" or "SETRATE" or "RECORD", _) => LoggedPlist(conn, req, "accepté, audio au jalon 3"),
+            ("TEARDOWN", _) => await HandleTeardownAsync(conn, req),
             _ => NotYetImplemented(conn, req),
         };
-        return Task.FromResult(response);
     }
+
+    private RtspResponse HandlePairSetup(RtspConnection conn, RtspRequest req)
+    {
+        var session = SessionOf(conn);
+        if (Tlv8.Decode(req.Body).GetByte(TlvType.State) == 1)
+            session.Pairing = new PairSetup(conn.Tag); // chaque M1 recommence un appairage
+        if (session.Pairing is null)
+            return Logged(conn, req, 470, "pair-setup sans M1 préalable");
+
+        var reply = session.Pairing.Handle(req.Body);
+        if (session.Pairing.SharedSecret is { } secret && session.SharedSecret is null)
+        {
+            session.SharedSecret = secret;
+            // La réponse M4 part en clair ; le chiffrement démarre à la requête suivante.
+            conn.PendingCipher = HapCipher.ForControlChannel(secret);
+            Log.Info(conn.Tag, $"✔ Appairage transient réussi avec « {conn.ClientName ?? conn.Remote.ToString()} »");
+        }
+        return RtspResponse.Ok().WithBody(reply, "application/octet-stream");
+    }
+
+    private async Task<RtspResponse> HandleSetupAsync(RtspConnection conn, RtspRequest req)
+    {
+        var session = SessionOf(conn);
+        if (session.SharedSecret is null)
+            return Logged(conn, req, 470, "SETUP avant l'appairage");
+
+        if (req.ReadPlist() is not Dictionary<string, object?> plist)
+            return Logged(conn, req, 400, "SETUP sans plist");
+        Log.Debug(conn.Tag, $"SETUP plist : {BinaryPlist.ToDebugString(MaskSecrets(plist))}");
+
+        if (plist.TryGetValue("streams", out var streams))
+        {
+            // SETUP n°2 : description des flux audio (shk, ct, audioFormat…). Traité au jalon 3.
+            Log.Warn(conn.Tag, $"SETUP n°2 (flux audio) reçu, à traiter au jalon 3 : {BinaryPlist.ToDebugString(MaskSecrets(streams))}");
+            return RtspResponse.WithStatus(501);
+        }
+
+        // SETUP n°1 : session, horloge, groupe.
+        var timing = plist.GetValueOrDefault("timingProtocol") as string ?? "?";
+        if (plist.GetValueOrDefault("groupUUID") is string g && Guid.TryParse(g, out var gid)) session.GroupId = gid;
+        Log.Info(conn.Tag, $"SETUP n°1 : timingProtocol={timing}, groupe={session.GroupId?.ToString() ?? "-"}, " +
+                           $"groupContainsGroupLeader={plist.GetValueOrDefault("groupContainsGroupLeader")}, " +
+                           $"émetteur « {plist.GetValueOrDefault("name")} » ({plist.GetValueOrDefault("model")})");
+        if (timing == "NTP")
+            Log.Warn(conn.Tag, "Horloge NTP demandée : seul PTP est prévu (émetteur ancien ?)");
+
+        if (session.Events is not null)
+        {
+            conn.Resources.Remove(session.Events);
+            await session.Events.DisposeAsync();
+        }
+        session.Events = new EventChannel(_ports, session.SharedSecret, conn.Tag);
+        conn.Resources.Add(session.Events);
+
+        var response = new Dictionary<string, object?>
+        {
+            ["eventPort"] = session.Events.Port,
+            ["timingPort"] = 0,
+        };
+        if (timing == "PTP")
+        {
+            var addresses = new List<object?> { conn.Local.Address.ToString() };
+            foreach (var a in new[] { _iface.IPv4 }.Concat(_iface.IPv6))
+                if (!addresses.Contains(a.ToString())) addresses.Add(a.ToString());
+            response["timingPeerInfo"] = new Dictionary<string, object?>
+            {
+                ["Addresses"] = addresses,
+                ["ID"] = conn.Local.Address.ToString(),
+            };
+        }
+        Log.Info(conn.Tag, $"SETUP n°1 → eventPort {session.Events.Port}");
+        return RtspResponse.Ok().WithPlist(response);
+    }
+
+    private static RtspResponse HandleSetPeers(RtspConnection conn, RtspRequest req)
+    {
+        var peers = req.ReadPlist();
+        Log.Info(conn.Tag, $"{req.Method} : horloges PTP du groupe = {BinaryPlist.ToDebugString(peers)} (utilisé au jalon 4)");
+        return RtspResponse.Ok();
+    }
+
+    private RtspResponse HandleGetParameter(RtspConnection conn, RtspRequest req)
+    {
+        var text = System.Text.Encoding.UTF8.GetString(req.Body).Trim();
+        Log.Debug(conn.Tag, $"GET_PARAMETER « {text} »");
+        if (text == "volume")
+            return RtspResponse.Ok().WithBody(System.Text.Encoding.ASCII.GetBytes(
+                $"volume: {_settings.InitialVolume.ToString("F6", System.Globalization.CultureInfo.InvariantCulture)}\r\n"), "text/parameters");
+        return RtspResponse.Ok();
+    }
+
+    private static RtspResponse HandleSetParameter(RtspConnection conn, RtspRequest req)
+    {
+        if (req.Header("Content-Type") == "text/parameters")
+            Log.Info(conn.Tag, $"SET_PARAMETER « {System.Text.Encoding.UTF8.GetString(req.Body).Trim()} »");
+        else
+            Log.Debug(conn.Tag, $"SET_PARAMETER {req.Header("Content-Type")} ({req.Body.Length} octets)");
+        return RtspResponse.Ok();
+    }
+
+    private static async Task<RtspResponse> HandleTeardownAsync(RtspConnection conn, RtspRequest req)
+    {
+        var plist = req.ReadPlist();
+        Log.Info(conn.Tag, $"TEARDOWN {BinaryPlist.ToDebugString(plist)}");
+        var session = SessionOf(conn);
+        var onlyStreams = plist is Dictionary<string, object?> d && d.ContainsKey("streams");
+        if (!onlyStreams && session.Events is not null)
+        {
+            conn.Resources.Remove(session.Events);
+            await session.Events.DisposeAsync();
+            session.Events = null;
+        }
+        return RtspResponse.Ok();
+    }
+
+    private static RtspResponse LoggedPlist(RtspConnection conn, RtspRequest req, string note)
+    {
+        var plist = req.HasBinaryPlist ? BinaryPlist.ToDebugString(req.ReadPlist()) : $"{req.Body.Length} octets";
+        Log.Info(conn.Tag, $"{req.Method} ({note}) : {plist}");
+        return RtspResponse.Ok();
+    }
+
+    private static RtspResponse Logged(RtspConnection conn, RtspRequest req, int status, string note, LogLevel level = LogLevel.Info)
+    {
+        Log.Write(level, conn.Tag, $"{req.Method} {req.Path} → {status} : {note}");
+        if (req.Body.Length > 0) Log.Debug(conn.Tag, $"  corps : {Log.Hex(req.Body)}");
+        return RtspResponse.WithStatus(status);
+    }
+
+    /// <summary>Copie d'un plist où les clés de session (shk) sont masquées, pour les logs.</summary>
+    private static object? MaskSecrets(object? o) => o switch
+    {
+        Dictionary<string, object?> d => d.ToDictionary(kv => kv.Key,
+            kv => kv.Key == "shk" && kv.Value is byte[] b ? $"<clé {b.Length} octets masquée>" : MaskSecrets(kv.Value)),
+        List<object?> l => l.Select(MaskSecrets).ToList(),
+        _ => o,
+    };
 
     private RtspResponse HandleOptions()
     {

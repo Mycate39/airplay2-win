@@ -17,7 +17,19 @@ public sealed class RtspConnection
     public string? ClientName { get; set; }
 
     /// <summary>État propre au protocole AirPlay (appairage, session…), rempli par le récepteur.</summary>
-    public Dictionary<string, object> State { get; } = new();
+    public object? Session { get; set; }
+
+    /// <summary>Chiffrement actif sur cette connexion (après l'appairage).</summary>
+    public Crypto.HapCipher? Cipher { get; internal set; }
+
+    /// <summary>
+    /// Chiffrement à activer juste APRÈS l'envoi de la réponse en cours
+    /// (la réponse M4 de pair-setup part encore en clair).
+    /// </summary>
+    public Crypto.HapCipher? PendingCipher { get; set; }
+
+    /// <summary>Ressources liées à la connexion (canal d'événements…), libérées à sa fermeture.</summary>
+    public List<IAsyncDisposable> Resources { get; } = new();
 
     public string Tag => $"rtsp#{Id}";
 }
@@ -88,23 +100,51 @@ public sealed class RtspServer : IAsyncDisposable
             {
                 var n = await stream.ReadAsync(buffer, ct);
                 if (n == 0) break;
-                parser.Feed(buffer.AsSpan(0, n));
+                if (conn.Cipher is { } cipher)
+                {
+                    var plain = cipher.Decrypt(buffer.AsSpan(0, n));
+                    Log.Trace(conn.Tag, $"{n} octets chiffrés reçus → {plain.Length} octets en clair");
+                    parser.Feed(plain);
+                }
+                else
+                {
+                    parser.Feed(buffer.AsSpan(0, n));
+                }
 
                 while (parser.TryParse() is { } request)
                 {
                     var response = await DispatchAsync(conn, request);
-                    await stream.WriteAsync(response.Serialize(request.Protocol), ct);
+                    var bytes = response.Serialize(request.Protocol);
+                    if (conn.Cipher is { } c) bytes = c.Encrypt(bytes);
+                    await stream.WriteAsync(bytes, ct);
+
+                    if (conn.PendingCipher is { } next)
+                    {
+                        conn.Cipher?.Dispose();
+                        conn.Cipher = next;
+                        conn.PendingCipher = null;
+                        Log.Info(conn.Tag, "Canal RTSP chiffré activé (ChaCha20-Poly1305)");
+                    }
                 }
             }
         }
         catch (OperationCanceledException) { }
         catch (IOException) { /* fermeture côté iPhone */ }
+        catch (System.Security.Cryptography.CryptographicException ex)
+        {
+            Log.Error(conn.Tag, "Déchiffrement impossible (clé ou compteur faux ?)", ex);
+        }
         catch (Exception ex)
         {
             Log.Error(conn.Tag, "Connexion interrompue", ex);
         }
         finally
         {
+            foreach (var r in conn.Resources)
+            {
+                try { await r.DisposeAsync(); } catch (Exception ex) { Log.Error(conn.Tag, "Libération d'une ressource", ex); }
+            }
+            conn.Cipher?.Dispose();
             client.Dispose();
             Log.Info(conn.Tag, "Connexion fermée");
         }
