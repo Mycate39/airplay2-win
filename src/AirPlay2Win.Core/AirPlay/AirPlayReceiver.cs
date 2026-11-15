@@ -6,6 +6,7 @@ using AirPlay2Win.Core.Mdns;
 using AirPlay2Win.Core.Network;
 using AirPlay2Win.Core.Plist;
 using AirPlay2Win.Core.Rtsp;
+using AirPlay2Win.Core.Timing;
 
 namespace AirPlay2Win.Core.AirPlay;
 
@@ -21,6 +22,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
     private readonly SelectedInterface _iface;
     private readonly ulong _features = AirPlayFeatures.Default;
     private readonly PortAllocator _ports;
+    private readonly PtpClock _ptp = new();
 
     private RtspServer? _server;
     private MdnsService? _airplayService;
@@ -46,7 +48,11 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         Log.Info("recepteur", $"Démarrage de « {_settings.Name} » — deviceid {_identity.DeviceId}, " +
                               $"features {AirPlayFeatures.ToTxt(_features)}, pk {_identity.PublicKeyHex}");
 
-        if (advertise) MfAudioDecoder.LogAvailability();
+        if (advertise)
+        {
+            MfAudioDecoder.LogAvailability();
+            _ptp.Start();
+        }
         _server = new RtspServer(_settings.RtspPort, HandleAsync, $"AirTunes/{_settings.SourceVersion}");
         _server.Start();
         if (!advertise) return;
@@ -215,8 +221,8 @@ public sealed class AirPlayReceiver : IAsyncDisposable
             {
                 stream = type switch
                 {
-                    StreamFormat.TypeRealtime => new RealtimeAudioStream(conn.Tag, format, shk, _ports, _settings.OutputDeviceId, _volume, _settings.VolumeRangeDb),
-                    StreamFormat.TypeBuffered => new BufferedAudioStream(conn.Tag, format, shk, _ports, _settings.OutputDeviceId, _volume, _settings.VolumeRangeDb),
+                    StreamFormat.TypeRealtime => new RealtimeAudioStream(conn.Tag, format, shk, _ports, OutputOptions),
+                    StreamFormat.TypeBuffered => new BufferedAudioStream(conn.Tag, format, shk, _ports, OutputOptions),
                     _ => throw new NotSupportedException($"type de flux {type}"),
                 };
             }
@@ -242,19 +248,35 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         return RtspResponse.Ok().WithPlist(new Dictionary<string, object?> { ["streams"] = responses });
     }
 
+    private AudioOutputOptions OutputOptions =>
+        new(_settings.OutputDeviceId, _volume, _settings.VolumeRangeDb, _settings.OutputLatencyMs, _ptp.IsRunning ? _ptp : null);
+
     private static async Task DisposeStreamAsync(RtspConnection conn, AudioStream stream)
     {
         conn.Resources.Remove(stream);
         await stream.DisposeAsync();
     }
 
-    private static RtspResponse HandleSetRateAnchorTime(RtspConnection conn, RtspRequest req)
+    private RtspResponse HandleSetRateAnchorTime(RtspConnection conn, RtspRequest req)
     {
         if (req.ReadPlist() is not Dictionary<string, object?> p) return RtspResponse.Ok();
         var rate = p.GetValueOrDefault("rate") as long? ?? 0;
         var rtpTime = p.GetValueOrDefault("rtpTime") as long?;
         Log.Info(conn.Tag, $"SETRATEANCHORTIME rate={rate} rtpTime={rtpTime} networkTime={p.GetValueOrDefault("networkTimeSecs")}.{p.GetValueOrDefault("networkTimeFrac")} " +
                            $"timeline={p.GetValueOrDefault("networkTimeTimelineID")}");
+        // Heure réseau : secondes + fraction binaire sur 64 bits, dans la base de l'horloge networkTimeTimelineID.
+        long? networkNs = null;
+        if (p.GetValueOrDefault("networkTimeSecs") is long secs)
+        {
+            var frac = p.GetValueOrDefault("networkTimeFrac") switch { long l => unchecked((ulong)l), ulong u => u, _ => 0UL };
+            networkNs = secs * 1_000_000_000L + (long)(((UInt128)frac * 1_000_000_000UL) >> 64);
+        }
+        var timeline = p.GetValueOrDefault("networkTimeTimelineID") switch { long l => unchecked((ulong)l), ulong u => u, _ => (ulong?)null };
+        if (timeline is { } clockId && networkNs is { } ns && rtpTime is { } anchorRtp)
+        {
+            Log.Info(conn.Tag, $"Horloge de référence : {_ptp.DescribeClock(clockId)}");
+            foreach (var s in SessionOf(conn).Streams) s.Player.SetAnchor(clockId, (uint)anchorRtp, ns);
+        }
         foreach (var s in SessionOf(conn).Streams)
         {
             if ((rate & 1) == 1 && rtpTime is { } t) s.Player.StartAt((uint)t);
@@ -279,10 +301,11 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         return RtspResponse.Ok();
     }
 
-    private static RtspResponse HandleSetPeers(RtspConnection conn, RtspRequest req)
+    private RtspResponse HandleSetPeers(RtspConnection conn, RtspRequest req)
     {
         var peers = req.ReadPlist();
-        Log.Info(conn.Tag, $"{req.Method} : horloges PTP du groupe = {BinaryPlist.ToDebugString(peers)} (utilisé au jalon 4)");
+        Log.Info(conn.Tag, $"{req.Method} : pairs PTP du groupe = {BinaryPlist.ToDebugString(peers)}");
+        if (!_ptp.IsRunning) Log.Warn(conn.Tag, "Horloge PTP arrêtée (ports 319/320 indisponibles) : pas de synchronisation possible");
         return RtspResponse.Ok();
     }
 
@@ -437,5 +460,6 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         if (_raopService is not null) await _raopService.DisposeAsync();
         if (_airplayService is not null) await _airplayService.DisposeAsync();
         if (_server is not null) await _server.DisposeAsync();
+        _ptp.Dispose();
     }
 }

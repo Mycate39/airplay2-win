@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using AirPlay2Win.Core.Logging;
 using AirPlay2Win.Core.Network;
+using AirPlay2Win.Core.Timing;
 
 namespace AirPlay2Win.Core.Audio;
 
@@ -17,6 +18,9 @@ public sealed record StreamFormat(int Type, int CompressionType, long AudioForma
         $"{CompressionType switch { CtAlac => "ALAC", CtAac => "AAC-LC", CtAacEld => "AAC-ELD", CtOpus => "Opus", _ => $"ct={CompressionType}" }}, " +
         $"{SampleRate} Hz, {SamplesPerFrame} échantillons/trame, audioFormat=0x{AudioFormat:X}";
 }
+
+/// <summary>Options de sortie communes aux flux.</summary>
+public sealed record AudioOutputOptions(string? DeviceId, double Volume, double VolumeRangeDb, double ExtraLatencyMs, PtpClock? Ptp);
 
 /// <summary>Base commune : déchiffrement → décodage → lecture.</summary>
 public abstract class AudioStream : IAsyncDisposable
@@ -35,7 +39,7 @@ public abstract class AudioStream : IAsyncDisposable
     public abstract int DataPort { get; }
     public int ControlPort => ((IPEndPoint)_control.Client.LocalEndPoint!).Port;
 
-    protected AudioStream(string tag, StreamFormat format, byte[] shk, PortAllocator ports, string? deviceId, double volume, double volumeRangeDb, bool autoStart)
+    protected AudioStream(string tag, StreamFormat format, byte[] shk, PortAllocator ports, AudioOutputOptions output, bool autoStart)
     {
         Tag = tag;
         Format = format;
@@ -48,14 +52,17 @@ public abstract class AudioStream : IAsyncDisposable
         };
         Log.Info(tag, $"Décodeur : {Decoder.Description}");
 
-        Player = new AudioPlayer(tag, format.SampleRate, format.Channels, startThresholdSeconds: 0.35, autoStart);
-        Player.VolumeRangeDb = volumeRangeDb;
-        Player.SetVolume(volume);
-        Player.Open(deviceId);
+        Player = new AudioPlayer(tag, format.SampleRate, format.Channels, startThresholdSeconds: 0.35, autoStart, output.Ptp);
+        Player.VolumeRangeDb = output.VolumeRangeDb;
+        Player.SetVolume(output.Volume);
+        Player.Open(output.DeviceId, output.ExtraLatencyMs);
 
         _control = ports.BindUdp("controlPort");
         _controlLoop = Task.Run(() => ControlLoopAsync(Cts.Token));
     }
+
+    /// <summary>Décalage empirique appliqué à l'ancre des paquets 0xd7 (repris de shairport-sync).</summary>
+    public const uint RealtimeLatencyFudgeFrames = 11025;
 
     private static int BitDepth(StreamFormat f) => f.AudioFormat == 0x200000 ? 24 : 16; // ALAC/48k/24 bits
 
@@ -86,7 +93,12 @@ public abstract class AudioStream : IAsyncDisposable
         Player.Enqueue(rtp.Timestamp, pcm);
     }
 
-    /// <summary>Port de contrôle : demandes de retransmission, annonces de temps… Journalisé pour l'instant.</summary>
+    /// <summary>
+    /// Port de contrôle. Flux realtime : paquets 215 (0xd7) = ancre de temps PTP, 0xd6 = paquet audio
+    /// retransmis. Disposition d'après rtp.c de shairport-sync (MIT) :
+    ///   [4..8] trame RTP (latence comprise), [8..16] heure réseau en ns, [16..20] trame de référence,
+    ///   [20..28] clockId. L'ancre retenue est « trame − 11025 » à l'heure réseau (valeur empirique de shairport-sync).
+    /// </summary>
     private async Task ControlLoopAsync(CancellationToken ct)
     {
         try
@@ -94,8 +106,25 @@ public abstract class AudioStream : IAsyncDisposable
             while (!ct.IsCancellationRequested)
             {
                 var r = await _control.ReceiveAsync(ct);
-                if (_controlLogged++ < 10)
-                    Log.Debug(Tag, $"Port de contrôle : paquet type 0x{(r.Buffer.Length > 1 ? r.Buffer[1] : 0):X2} de {r.RemoteEndPoint} : {Log.Hex(r.Buffer, 32)}");
+                var b = r.Buffer;
+                if (b.Length >= 28 && b[1] == 215)
+                {
+                    var frame1 = BinaryPrimitives.ReadUInt32BigEndian(b.AsSpan(4));
+                    var networkNs = (long)BinaryPrimitives.ReadUInt64BigEndian(b.AsSpan(8));
+                    var frame2 = BinaryPrimitives.ReadUInt32BigEndian(b.AsSpan(16));
+                    var clockId = BinaryPrimitives.ReadUInt64BigEndian(b.AsSpan(20));
+                    if (_controlLogged++ < 3)
+                        Log.Debug(Tag, $"Ancre realtime 0xd7 : trame {frame1}, heure {networkNs / 1e9:F6} s, latence annoncée {(int)(frame2 - frame1)} trames, horloge {clockId:X16}");
+                    Player.SetAnchor(clockId, frame1 - RealtimeLatencyFudgeFrames, networkNs);
+                }
+                else if (b.Length > 4 + 12 && b[1] == 0xd6)
+                {
+                    HandlePacket(b.AsSpan(4)); // paquet audio retransmis
+                }
+                else if (_controlLogged++ < 10)
+                {
+                    Log.Debug(Tag, $"Port de contrôle : paquet type 0x{(b.Length > 1 ? b[1] : 0):X2} de {r.RemoteEndPoint} : {Log.Hex(b, 32)}");
+                }
             }
         }
         catch (OperationCanceledException) { }
@@ -123,8 +152,8 @@ public sealed class RealtimeAudioStream : AudioStream
 
     public override int DataPort => ((IPEndPoint)_data.Client.LocalEndPoint!).Port;
 
-    public RealtimeAudioStream(string tag, StreamFormat format, byte[] shk, PortAllocator ports, string? deviceId, double volume, double volumeRangeDb)
-        : base(tag, format, shk, ports, deviceId, volume, volumeRangeDb, autoStart: true)
+    public RealtimeAudioStream(string tag, StreamFormat format, byte[] shk, PortAllocator ports, AudioOutputOptions output)
+        : base(tag, format, shk, ports, output, autoStart: true)
     {
         _data = ports.BindUdp("dataPort realtime");
         _data.Client.ReceiveBufferSize = 1 << 20;
@@ -170,8 +199,8 @@ public sealed class BufferedAudioStream : AudioStream
 
     public override int DataPort => ((IPEndPoint)_listener.LocalEndpoint).Port;
 
-    public BufferedAudioStream(string tag, StreamFormat format, byte[] shk, PortAllocator ports, string? deviceId, double volume, double volumeRangeDb)
-        : base(tag, format, shk, ports, deviceId, volume, volumeRangeDb, autoStart: false)
+    public BufferedAudioStream(string tag, StreamFormat format, byte[] shk, PortAllocator ports, AudioOutputOptions output)
+        : base(tag, format, shk, ports, output, autoStart: false)
     {
         _listener = ports.ListenTcp("dataPort buffered");
         _loop = Task.Run(() => LoopAsync(Cts.Token));

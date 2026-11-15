@@ -1,84 +1,107 @@
 using AirPlay2Win.Core.Logging;
-using NAudio.CoreAudioApi;
+using AirPlay2Win.Core.Timing;
 using NAudio.Wave;
 
 namespace AirPlay2Win.Core.Audio;
 
 /// <summary>
-/// File de lecture ordonnée par horodatage RTP + sortie WASAPI.
+/// File de lecture ordonnée par horodatage RTP, qui joue chaque échantillon à l'heure voulue.
 ///
-/// Jalon 3 (single-room) : la lecture se cale sur l'horloge locale. On démarre quand assez d'audio
-/// est en tampon (flux realtime) ou quand l'émetteur envoie rate=1 (flux buffered), puis on lit les
-/// échantillons à la suite. Le calage sur l'horloge PTP du groupe viendra au jalon 4.
+/// Avec une ancre (rtpTime ↔ heure réseau PTP, venant de SETRATEANCHORTIME ou des paquets 0xd7)
+/// et une horloge PTP valide, la position voulue à l'instant où le bloc sera entendu vaut :
+///   rtp(t) = rtpAncre + (heureMaître(t) − heureAncre) × fréquence
+/// On compare à la position réelle et on corrige :
+///   • écart > 15 ms : recalage immédiat (on saute de l'audio, ou on attend en silence) ;
+///   • écart > 0,5 ms : un échantillon supprimé ou répété par bloc (≈ 10 ms), inaudible,
+///     ce qui compense la dérive de la carte son (jusqu'à ~2000 ppm).
+/// Sans ancre ou sans horloge PTP, on retombe sur le comportement du jalon 3 (horloge locale).
 /// </summary>
-public sealed class AudioPlayer : ISampleProvider, IDisposable
+public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
 {
+    private const double HardThresholdSeconds = 0.015;
+    private const double DeadBandSeconds = 0.0005;
+
     private readonly object _lock = new();
     private readonly SortedDictionary<long, float[]> _frames = new();
     private readonly string _tag;
     private readonly int _channels;
     private readonly int _startThresholdFrames;
     private readonly bool _autoStart;
-    private WasapiOut? _output;
+    private readonly PtpClock? _ptp;
+    private WasapiRenderer? _renderer;
 
-    private long _lastExtended = -1;     // dernier horodatage RTP étendu reçu (gestion du rebouclage 32 bits)
-    private long _playPosition = -1;     // horodatage RTP (étendu) du prochain échantillon à jouer
+    private long _lastExtended = -1;
+    private long _playPosition = -1;
     private bool _playing;
     private float _gain = 1f;
+    private readonly float[] _lastFrame;
+
+    // ancre PTP
+    private bool _hasAnchor;
+    private ulong _anchorClock;
+    private long _anchorRtp;
+    private long _anchorNetworkNs;
+    private bool _synced;
+    private bool _warnedNoClock;
 
     // statistiques
-    private long _framesPlayed, _silenceFrames, _gapFrames, _lateDropped;
+    private long _framesPlayed, _silenceFrames, _gapFrames, _lateDropped, _skipped, _repeated, _hardResyncs;
+    private double _errSum, _errMin = double.MaxValue, _errMax = double.MinValue;
+    private int _errCount;
     private DateTime _lastStats = DateTime.UtcNow;
 
     public WaveFormat WaveFormat { get; }
     public int SampleRate => WaveFormat.SampleRate;
 
-    /// <param name="autoStart">true : démarre seul quand le tampon atteint le seuil (flux realtime).</param>
-    public AudioPlayer(string tag, int sampleRate, int channels, double startThresholdSeconds, bool autoStart)
+    /// <summary>Dernier écart mesuré (ms, positif = en avance sur l'heure voulue).</summary>
+    public double? LastSyncErrorMs { get; private set; }
+
+    public AudioPlayer(string tag, int sampleRate, int channels, double startThresholdSeconds, bool autoStart, PtpClock? ptp = null)
     {
         _tag = tag;
         _channels = channels;
+        _ptp = ptp;
         WaveFormat = WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, channels);
         _startThresholdFrames = (int)(startThresholdSeconds * sampleRate);
         _autoStart = autoStart;
+        _lastFrame = new float[channels];
     }
 
-    /// <summary>Ouvre la sortie WASAPI (mode partagé). deviceId null = périphérique par défaut.</summary>
-    public void Open(string? deviceId)
+    public void Open(string? deviceId, double extraLatencyMs)
     {
-        using var enumerator = new MMDeviceEnumerator();
-        var device = deviceId is { Length: > 0 }
-            ? enumerator.GetDevice(deviceId)
-            : enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        _output = new WasapiOut(device, AudioClientShareMode.Shared, useEventSync: true, latency: 50);
-        _output.Init(this);
-        _output.Play();
-        Log.Info(_tag, $"Sortie audio : « {device.FriendlyName} » (WASAPI partagé, {WaveFormat.SampleRate} Hz, {_channels} canaux)");
+        _renderer = new WasapiRenderer(_tag, this, deviceId, extraLatencyMs);
     }
+
+    public double ExtraLatencyMs
+    {
+        get => _renderer?.ExtraLatencyMs ?? 0;
+        set { if (_renderer is not null) _renderer.ExtraLatencyMs = value; }
+    }
+
+    // ───────────────────────────── volume ─────────────────────────────
+
+    public const double DefaultVolumeRangeDb = 30;
+    public double VolumeRangeDb { get; set; } = DefaultVolumeRangeDb;
 
     /// <summary>
-    /// Volume AirPlay (-30..0, -144 = muet) → gain linéaire. La position du curseur iOS est répartie
-    /// sur <paramref name="rangeDb"/> dB d'atténuation : 30 dB par défaut (le volume AirPlay est déjà en dB).
-    /// Une plage plus petite rend le son plus fort à mi-course ; 0 = volume AirPlay ignoré (toujours plein).
+    /// Volume AirPlay (-30..0, -144 = muet) → gain linéaire, réparti sur <paramref name="rangeDb"/> dB.
+    /// 0 = volume AirPlay ignoré (toujours plein volume).
     /// </summary>
     public static float GainFromAirPlayVolume(double airplayDb, double rangeDb = DefaultVolumeRangeDb)
     {
-        if (airplayDb < -30) return 0f; // -144 = muet
+        if (airplayDb < -30) return 0f;
         if (rangeDb <= 0) return 1f;
         var db = Math.Clamp(airplayDb, -30, 0) / 30.0 * rangeDb;
         return (float)Math.Pow(10, db / 20.0);
     }
-
-    public const double DefaultVolumeRangeDb = 30;
-
-    public double VolumeRangeDb { get; set; } = DefaultVolumeRangeDb;
 
     public void SetVolume(double airplayDb)
     {
         lock (_lock) _gain = GainFromAirPlayVolume(airplayDb, VolumeRangeDb);
     }
 
-    /// <summary>Étend un horodatage RTP 32 bits en 64 bits, en suivant les rebouclages.</summary>
+    // ───────────────────────────── entrées ─────────────────────────────
+
     private long Extend(uint ts)
     {
         if (_lastExtended < 0) return _lastExtended = ts;
@@ -88,7 +111,9 @@ public sealed class AudioPlayer : ISampleProvider, IDisposable
         return ext;
     }
 
-    /// <summary>Ajoute des échantillons décodés (entrelacés) commençant à l'horodatage RTP donné.</summary>
+    /// <summary>Étend sans faire avancer la référence (pour une ancre ou un flush).</summary>
+    private long ExtendNear(uint ts) => _lastExtended < 0 ? ts : _lastExtended + (int)(ts - (uint)_lastExtended);
+
     public void Enqueue(uint rtpTimestamp, float[] samples)
     {
         if (samples.Length == 0) return;
@@ -106,20 +131,47 @@ public sealed class AudioPlayer : ISampleProvider, IDisposable
             {
                 _playPosition = _frames.Keys.First();
                 _playing = true;
-                Log.Info(_tag, $"Lecture démarrée (tampon {BufferedFramesUnlocked() * 1000 / SampleRate} ms)");
+                Log.Info(_tag, $"Lecture démarrée (tampon {BufferedFramesUnlocked() * 1000 / SampleRate} ms{(_hasAnchor ? ", calée sur PTP" : "")})");
             }
         }
     }
 
-    /// <summary>Flux buffered : démarre (ou reprend) la lecture à partir de l'horodatage RTP indiqué.</summary>
+    /// <summary>Ancre de temps : l'échantillon <paramref name="rtpTimestamp"/> doit être entendu à <paramref name="networkTimeNs"/> (horloge <paramref name="clockId"/>).</summary>
+    public void SetAnchor(ulong clockId, uint rtpTimestamp, long networkTimeNs)
+    {
+        lock (_lock)
+        {
+            var ext = ExtendNear(rtpTimestamp);
+            var changed = !_hasAnchor || clockId != _anchorClock;
+            if (_hasAnchor && !changed)
+            {
+                // Cohérence avec l'ancre précédente (dérive annoncée par l'émetteur), pour les journaux.
+                var expectedNs = _anchorNetworkNs + (ext - _anchorRtp) * 1_000_000_000L / SampleRate;
+                var diffMs = (networkTimeNs - expectedNs) / 1e6;
+                if (Math.Abs(diffMs) > 1) Log.Debug(_tag, $"Nouvelle ancre décalée de {diffMs:F2} ms par rapport à la précédente");
+            }
+            _hasAnchor = true;
+            _anchorClock = clockId;
+            _anchorRtp = ext;
+            _anchorNetworkNs = networkTimeNs;
+            if (changed)
+            {
+                _synced = false;
+                _warnedNoClock = false;
+                Log.Info(_tag, $"Ancre : rtp={rtpTimestamp} ↔ {networkTimeNs / 1e9:F6} s sur l'horloge {clockId:X16}");
+            }
+        }
+    }
+
     public void StartAt(uint rtpTimestamp)
     {
         lock (_lock)
         {
-            var ts = _lastExtended < 0 ? rtpTimestamp : Extend(rtpTimestamp);
+            var ts = ExtendNear(rtpTimestamp);
             _playPosition = ts;
             DropBeforeUnlocked(ts);
             _playing = true;
+            _synced = false;
             Log.Info(_tag, $"Lecture à partir de rtp={rtpTimestamp} (tampon {BufferedFramesUnlocked() * 1000 / SampleRate} ms)");
         }
     }
@@ -130,18 +182,19 @@ public sealed class AudioPlayer : ISampleProvider, IDisposable
         {
             if (_playing) Log.Info(_tag, "Pause");
             _playing = false;
+            _synced = false;
         }
     }
 
-    /// <summary>Supprime tout l'audio jusqu'à l'horodatage indiqué (exclu).</summary>
     public void FlushUntil(uint rtpTimestamp)
     {
         lock (_lock)
         {
-            var ts = _lastExtended < 0 ? rtpTimestamp : Extend(rtpTimestamp);
+            var ts = ExtendNear(rtpTimestamp);
             var before = _frames.Count;
             DropBeforeUnlocked(ts);
             if (_playPosition >= 0 && _playPosition < ts) _playPosition = ts;
+            _synced = false;
             Log.Info(_tag, $"Flush jusqu'à rtp={rtpTimestamp} : {before - _frames.Count} trames supprimées");
         }
     }
@@ -154,11 +207,12 @@ public sealed class AudioPlayer : ISampleProvider, IDisposable
             _playing = false;
             _playPosition = -1;
             _lastExtended = -1;
+            _hasAnchor = false;
+            _synced = false;
             Log.Info(_tag, "Tampon audio vidé");
         }
     }
 
-    /// <summary>Durée d'audio en attente (secondes), pour réguler la lecture du flux TCP.</summary>
     public double BufferedSeconds
     {
         get { lock (_lock) return BufferedFramesUnlocked() / (double)SampleRate; }
@@ -178,65 +232,142 @@ public sealed class AudioPlayer : ISampleProvider, IDisposable
         foreach (var k in drop) _frames.Remove(k);
     }
 
-    /// <summary>Appelé par WASAPI : remplit le tampon de sortie.</summary>
+    // ───────────────────────────── sortie ─────────────────────────────
+
+    /// <summary>Sans contrainte d'heure (tests, ou sortie sans horloge).</summary>
     public int Read(float[] buffer, int offset, int count)
+    {
+        var tmp = offset == 0 ? buffer : new float[count];
+        Render(tmp, count / _channels, heardAtNs: long.MinValue);
+        if (offset != 0) Array.Copy(tmp, 0, buffer, offset, count);
+        return count;
+    }
+
+    public void Render(float[] buffer, int frames, long heardAtNs)
     {
         lock (_lock)
         {
-            var written = 0;
-            while (written < count)
+            var written = 0; // en trames
+            var repeatOne = false;
+
+            if (_playing && _hasAnchor && heardAtNs != long.MinValue)
             {
-                if (!_playing || _frames.Count == 0)
+                if (_ptp is not null && _ptp.TryLocalToMaster(_anchorClock, heardAtNs, out var masterNs))
                 {
-                    // silence (pause ou sous-alimentation), sans avancer la position de lecture
-                    Array.Clear(buffer, offset + written, count - written);
-                    if (_playing) _silenceFrames += (count - written) / _channels;
-                    written = count;
-                    break;
+                    var desired = _anchorRtp + (masterNs - _anchorNetworkNs) * (double)SampleRate / 1e9;
+                    if (!_synced)
+                    {
+                        _playPosition = (long)Math.Round(desired);
+                        _synced = true;
+                        Log.Info(_tag, $"Lecture calée sur l'horloge PTP {_anchorClock:X16} (rtp {_playPosition})");
+                    }
+                    var err = _playPosition - desired; // > 0 : en avance (on joue trop tôt)
+                    TrackError(err);
+                    var hard = HardThresholdSeconds * SampleRate;
+                    var dead = DeadBandSeconds * SampleRate;
+                    if (err > hard)
+                    {
+                        // trop tôt : silence pendant l'écart, sans avancer
+                        var wait = (int)Math.Min(err, frames);
+                        Array.Clear(buffer, 0, wait * _channels);
+                        written = wait;
+                        _hardResyncs++;
+                    }
+                    else if (err < -hard)
+                    {
+                        _playPosition = (long)Math.Round(desired); // trop tard : on saute
+                        _hardResyncs++;
+                    }
+                    else if (err > dead) repeatOne = true;
+                    else if (err < -dead) { _playPosition++; _skipped++; }
                 }
-
-                var (key, frame) = _frames.First();
-                var frameLen = frame.Length / _channels;
-                if (key + frameLen <= _playPosition)
+                else if (!_warnedNoClock)
                 {
-                    _frames.Remove(key); // trame entièrement passée
-                    continue;
+                    _warnedNoClock = true;
+                    Log.Warn(_tag, $"Horloge PTP {_anchorClock:X16} indisponible : lecture sur l'horloge locale. {_ptp?.DescribeClock(_anchorClock)}");
                 }
-                if (key > _playPosition)
-                {
-                    // trou (paquet perdu) : silence jusqu'à la trame suivante
-                    var gap = (int)Math.Min(key - _playPosition, (count - written) / _channels);
-                    Array.Clear(buffer, offset + written, gap * _channels);
-                    written += gap * _channels;
-                    _playPosition += gap;
-                    _gapFrames += gap;
-                    continue;
-                }
-
-                var start = (int)(_playPosition - key);
-                var n = Math.Min(frameLen - start, (count - written) / _channels);
-                for (var i = 0; i < n * _channels; i++)
-                    buffer[offset + written + i] = frame[start * _channels + i] * _gain;
-                written += n * _channels;
-                _playPosition += n;
-                _framesPlayed += n;
-                if (start + n >= frameLen) _frames.Remove(key);
             }
 
-            if ((DateTime.UtcNow - _lastStats).TotalSeconds >= 10)
-            {
-                _lastStats = DateTime.UtcNow;
-                Log.Debug(_tag, $"Lecture : joué {_framesPlayed * 1000 / SampleRate} ms, tampon {BufferedFramesUnlocked() * 1000 / SampleRate} ms, " +
-                                $"silences {_silenceFrames * 1000 / SampleRate} ms, trous {_gapFrames * 1000 / SampleRate} ms, paquets en retard {_lateDropped}");
-            }
-            return count;
+            FillFrames(buffer, written, frames, repeatOne);
+            MaybeLogStats();
         }
+    }
+
+    private void FillFrames(float[] buffer, int written, int frames, bool repeatOne)
+    {
+        while (written < frames)
+        {
+            if (!_playing || _frames.Count == 0)
+            {
+                Array.Clear(buffer, written * _channels, (frames - written) * _channels);
+                if (_playing) _silenceFrames += frames - written;
+                return;
+            }
+
+            var (key, frame) = _frames.First();
+            var frameLen = frame.Length / _channels;
+            if (key + frameLen <= _playPosition)
+            {
+                _frames.Remove(key);
+                continue;
+            }
+            if (key > _playPosition)
+            {
+                var gap = (int)Math.Min(key - _playPosition, frames - written);
+                Array.Clear(buffer, written * _channels, gap * _channels);
+                written += gap;
+                _playPosition += gap;
+                _gapFrames += gap;
+                continue;
+            }
+
+            var start = (int)(_playPosition - key);
+            if (repeatOne)
+            {
+                // insère une copie de l'échantillon courant sans avancer : retarde la lecture d'1 trame
+                for (var c = 0; c < _channels; c++) buffer[written * _channels + c] = frame[start * _channels + c] * _gain;
+                written++;
+                _repeated++;
+                repeatOne = false;
+                continue;
+            }
+
+            var n = Math.Min(frameLen - start, frames - written);
+            for (var i = 0; i < n * _channels; i++)
+                buffer[written * _channels + i] = frame[start * _channels + i] * _gain;
+            written += n;
+            _playPosition += n;
+            _framesPlayed += n;
+            if (start + n >= frameLen) _frames.Remove(key);
+        }
+    }
+
+    private void TrackError(double errFrames)
+    {
+        var ms = errFrames * 1000.0 / SampleRate;
+        LastSyncErrorMs = ms;
+        _errSum += ms;
+        _errCount++;
+        if (ms < _errMin) _errMin = ms;
+        if (ms > _errMax) _errMax = ms;
+    }
+
+    private void MaybeLogStats()
+    {
+        if ((DateTime.UtcNow - _lastStats).TotalSeconds < 10) return;
+        _lastStats = DateTime.UtcNow;
+        var sync = _errCount > 0
+            ? $", écart PTP moyen {_errSum / _errCount:F2} ms [{_errMin:F2} ; {_errMax:F2}], corrections −{_skipped}/+{_repeated}, recalages {_hardResyncs}"
+            : _hasAnchor ? ", ancre reçue mais pas d'horloge PTP" : ", pas d'ancre PTP";
+        Log.Debug(_tag, $"Lecture : joué {_framesPlayed * 1000 / SampleRate} ms, tampon {BufferedFramesUnlocked() * 1000 / SampleRate} ms, " +
+                        $"silences {_silenceFrames * 1000 / SampleRate} ms, trous {_gapFrames * 1000 / SampleRate} ms, en retard {_lateDropped}{sync}");
+        _errSum = 0; _errCount = 0; _errMin = double.MaxValue; _errMax = double.MinValue;
+        _skipped = 0; _repeated = 0; _hardResyncs = 0;
     }
 
     public void Dispose()
     {
-        try { _output?.Stop(); } catch { }
-        _output?.Dispose();
-        _output = null;
+        _renderer?.Dispose();
+        _renderer = null;
     }
 }
