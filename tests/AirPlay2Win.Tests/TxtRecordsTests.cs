@@ -73,3 +73,33 @@ public class TxtRecordsTests
         Assert.Equal("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", id.PublicKeyHex);
     }
 }
+
+public class SettingsStoreTests
+{
+    [Fact]
+    public void Reglages_aller_retour()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"ap2w-settings-{Guid.NewGuid():N}.json");
+        try
+        {
+            var s = new AirPlay2Win.Core.Config.ReceiverSettings { Name = "Salon", OutputLatencyMs = 42, LocalGainPercent = 80, OutputDeviceId = "{abc}" };
+            AirPlay2Win.Core.Config.SettingsStore.Save(s, path);
+            var back = AirPlay2Win.Core.Config.SettingsStore.Load(path);
+            Assert.Equal("Salon", back.Name);
+            Assert.Equal(42, back.OutputLatencyMs);
+            Assert.Equal(80, back.LocalGainPercent);
+            Assert.Equal("{abc}", back.OutputDeviceId);
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
+    public void Fichier_absent_ou_corrompu_donne_les_valeurs_par_defaut()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"ap2w-settings-{Guid.NewGuid():N}.json");
+        Assert.Equal(7000, AirPlay2Win.Core.Config.SettingsStore.Load(path).RtspPort);
+        File.WriteAllText(path, "{ pas du json");
+        try { Assert.Equal(Environment.MachineName, AirPlay2Win.Core.Config.SettingsStore.Load(path).Name); }
+        finally { File.Delete(path); }
+    }
+}

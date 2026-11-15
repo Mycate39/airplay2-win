@@ -36,9 +36,12 @@ public sealed class ReceiverSettings
 
     /// <summary>
     /// Latence de sortie non mesurable par Windows (ms) : HDMI, écran, ampli, Bluetooth…
-    /// À augmenter si le PC joue EN AVANCE sur le HomePod, à diminuer s'il est en retard.
+    /// À augmenter si le PC est EN RETARD sur le HomePod (il jouera plus tôt), à diminuer s'il est en avance.
     /// </summary>
     public double OutputLatencyMs { get; set; }
+
+    /// <summary>Volume local en % (appliqué en plus du volume de l'iPhone).</summary>
+    public double LocalGainPercent { get; set; } = 100;
 
     /// <summary>Volume initial proposé à iOS, en dB AirPlay (-30..0, -144 = muet).</summary>
     public double InitialVolume { get; set; } = -15.0;

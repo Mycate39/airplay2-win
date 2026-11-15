@@ -1,0 +1,58 @@
+<Window x:Class="AirPlay2Win.App.SettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="AirPlay2Win — Paramètres" Width="480" SizeToContent="Height"
+        ResizeMode="CanMinimize" WindowStartupLocation="CenterScreen"
+        Icon="Assets/app.ico" FontSize="13">
+    <StackPanel Margin="18,14,18,16">
+
+        <!-- État -->
+        <Border CornerRadius="6" Padding="12,9" Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="1">
+            <StackPanel>
+                <TextBlock x:Name="StatusText" FontWeight="SemiBold" TextWrapping="Wrap" Text="…"/>
+                <TextBlock x:Name="StatusDetail" Style="{StaticResource Hint}" Text=""/>
+            </StackPanel>
+        </Border>
+
+        <TextBlock Style="{StaticResource Label}" Text="Nom de l'enceinte"/>
+        <TextBox x:Name="NameBox" Padding="4,3"/>
+        <TextBlock Style="{StaticResource Hint}" Text="Nom affiché dans le menu AirPlay de l'iPhone."/>
+
+        <TextBlock Style="{StaticResource Label}" Text="Sortie audio"/>
+        <ComboBox x:Name="DeviceBox" DisplayMemberPath="Name"/>
+
+        <TextBlock Style="{StaticResource Label}" Text="Volume local"/>
+        <DockPanel>
+            <TextBlock x:Name="GainLabel" DockPanel.Dock="Right" Width="48" TextAlignment="Right" VerticalAlignment="Center"/>
+            <Slider x:Name="GainSlider" Minimum="0" Maximum="100" TickFrequency="5" IsSnapToTickEnabled="True"
+                    ValueChanged="GainSlider_ValueChanged"/>
+        </DockPanel>
+        <CheckBox x:Name="IgnoreIphoneVolume" Margin="0,6,0,0" Content="Ignorer le volume de l'iPhone (toujours plein volume)"
+                  Checked="LiveSetting_Changed" Unchecked="LiveSetting_Changed"/>
+
+        <TextBlock Style="{StaticResource Label}" Text="Décalage de latence (ms)"/>
+        <DockPanel>
+            <TextBox x:Name="LatencyBox" DockPanel.Dock="Right" Width="56" Margin="8,0,0,0" TextAlignment="Right"
+                     LostFocus="LatencyBox_LostFocus" KeyDown="LatencyBox_KeyDown"/>
+            <Slider x:Name="LatencySlider" Minimum="-200" Maximum="500" TickFrequency="5" IsSnapToTickEnabled="True"
+                    ValueChanged="LatencySlider_ValueChanged"/>
+        </DockPanel>
+        <TextBlock Style="{StaticResource Hint}"
+                   Text="Pour la synchro avec un HomePod : augmente si le PC est en retard, diminue s'il est en avance. Utile surtout en HDMI, sur un ampli ou en Bluetooth."/>
+
+        <TextBlock Style="{StaticResource Label}" Text="Interface réseau"/>
+        <ComboBox x:Name="InterfaceBox" DisplayMemberPath="Name"/>
+
+        <CheckBox x:Name="StartupBox" Margin="0,14,0,0" Content="Démarrer avec Windows"/>
+
+        <DockPanel Margin="0,18,0,0" LastChildFill="False">
+            <Button DockPanel.Dock="Left" Content="Pare-feu…" Click="Firewall_Click"
+                    ToolTip="Ouvre les ports nécessaires (TCP 7000, UDP 319/320, plage 7001-7010). Demande les droits administrateur."/>
+            <Button DockPanel.Dock="Left" Margin="8,0,0,0" Content="Journal…" Click="Log_Click"/>
+            <Button DockPanel.Dock="Right" Margin="8,0,0,0" Content="Fermer" IsCancel="True" Click="Close_Click"/>
+            <Button DockPanel.Dock="Right" x:Name="SaveButton" Content="Enregistrer" IsDefault="True" Click="Save_Click"/>
+        </DockPanel>
+        <TextBlock x:Name="SaveHint" Style="{StaticResource Hint}" HorizontalAlignment="Right"
+                   Text="Le nom, la sortie et l'interface redémarrent le récepteur (la lecture en cours s'arrête)."/>
+    </StackPanel>
+</Window>

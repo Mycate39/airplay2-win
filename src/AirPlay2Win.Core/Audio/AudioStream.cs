@@ -37,6 +37,7 @@ public abstract class AudioStream : IAsyncDisposable
 
     public AudioPlayer Player { get; }
     public abstract int DataPort { get; }
+    public string Description => Format.Describe();
     public int ControlPort => ((IPEndPoint)_control.Client.LocalEndPoint!).Port;
 
     protected AudioStream(string tag, StreamFormat format, byte[] shk, PortAllocator ports, AudioOutputOptions output, bool autoStart)

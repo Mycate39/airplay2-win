@@ -77,10 +77,67 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         public readonly List<AudioStream> Streams = new();
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<RtspConnection, Session> _sessions = new();
+
+    /// <summary>Retire la session de la liste des sessions actives à la fermeture de la connexion.</summary>
+    private sealed class SessionTracker(AirPlayReceiver owner, RtspConnection conn) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+        {
+            owner._sessions.TryRemove(conn, out _);
+            owner.StatusChanged?.Invoke();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    /// <summary>Déclenché quand une session démarre, change ou se termine (pour l'interface).</summary>
+    public event Action? StatusChanged;
+
+    public sealed record SessionInfo(string Client, string Remote, bool Paired, string? Stream, bool Playing, double? SyncErrorMs, double BufferedSeconds);
+    public sealed record Snapshot(string Name, bool PtpRunning, IReadOnlyList<SessionInfo> Sessions);
+
+    /// <summary>État courant, pour l'interface (lecture seule).</summary>
+    public Snapshot GetSnapshot()
+    {
+        var list = _sessions.Select(kv =>
+        {
+            var (conn, s) = (kv.Key, kv.Value);
+            var stream = s.Streams.FirstOrDefault();
+            return new SessionInfo(conn.ClientName ?? conn.Remote.Address.ToString(), conn.Remote.ToString(), s.SharedSecret is not null,
+                stream?.Description, stream?.Player.IsPlaying ?? false, stream?.Player.LastSyncErrorMs, stream?.Player.BufferedSeconds ?? 0);
+        }).ToList();
+        return new Snapshot(_settings.Name, _ptp.IsRunning, list);
+    }
+
+    /// <summary>Applique à chaud les réglages qui ne demandent pas de redémarrage (latence, volume local, plage de volume).</summary>
+    public void ApplyLiveSettings()
+    {
+        foreach (var s in _sessions.Values)
+            foreach (var st in s.Streams)
+                ApplyPlayerSettings(st.Player);
+        Log.Info("recepteur", $"Réglages appliqués : latence {_settings.OutputLatencyMs:F0} ms, volume local {_settings.LocalGainPercent:F0} %, plage {_settings.VolumeRangeDb:F0} dB");
+    }
+
+    private void ApplyPlayerSettings(AudioPlayer p)
+    {
+        p.ExtraLatencyMs = _settings.OutputLatencyMs;
+        p.VolumeRangeDb = _settings.VolumeRangeDb;
+        p.LocalGain = (float)(_settings.LocalGainPercent / 100.0);
+        p.SetVolume(_volume);
+    }
+
     /// <summary>Volume AirPlay courant (dB, -30..0, -144 = muet), commun à toutes les sessions.</summary>
     private double _volume;
 
-    private static Session SessionOf(RtspConnection conn) => (Session)(conn.Session ??= new Session());
+    private Session SessionOf(RtspConnection conn)
+    {
+        if (conn.Session is Session existing) return existing;
+        var s = new Session();
+        conn.Session = s;
+        _sessions[conn] = s;
+        conn.Resources.Add(new SessionTracker(this, conn));
+        return s;
+    }
 
     private async Task<RtspResponse> HandleAsync(RtspConnection conn, RtspRequest req)
     {
@@ -125,6 +182,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
             // La réponse M4 part en clair ; le chiffrement démarre à la requête suivante.
             conn.PendingCipher = HapCipher.ForControlChannel(secret);
             Log.Info(conn.Tag, $"✔ Appairage transient réussi avec « {conn.ClientName ?? conn.Remote.ToString()} »");
+            StatusChanged?.Invoke();
         }
         return RtspResponse.Ok().WithBody(reply, "application/octet-stream");
     }
@@ -233,6 +291,8 @@ public sealed class AirPlayReceiver : IAsyncDisposable
             }
 
             session.Streams.Add(stream);
+            ApplyPlayerSettings(stream.Player);
+            StatusChanged?.Invoke();
             conn.Resources.Add(stream);
 
             var r = new Dictionary<string, object?>
@@ -285,7 +345,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         return RtspResponse.Ok();
     }
 
-    private static RtspResponse HandleFlushBuffered(RtspConnection conn, RtspRequest req)
+    private RtspResponse HandleFlushBuffered(RtspConnection conn, RtspRequest req)
     {
         var p = req.ReadPlist() as Dictionary<string, object?>;
         Log.Info(conn.Tag, $"FLUSHBUFFERED {BinaryPlist.ToDebugString(p)}");
@@ -294,7 +354,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         return RtspResponse.Ok();
     }
 
-    private static RtspResponse HandleFlush(RtspConnection conn, RtspRequest req)
+    private RtspResponse HandleFlush(RtspConnection conn, RtspRequest req)
     {
         Log.Info(conn.Tag, $"FLUSH {req.Header("RTP-Info") ?? ""}");
         foreach (var s in SessionOf(conn).Streams) s.Player.Clear();
@@ -338,7 +398,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         return RtspResponse.Ok();
     }
 
-    private static async Task<RtspResponse> HandleTeardownAsync(RtspConnection conn, RtspRequest req)
+    private async Task<RtspResponse> HandleTeardownAsync(RtspConnection conn, RtspRequest req)
     {
         var plist = req.ReadPlist();
         Log.Info(conn.Tag, $"TEARDOWN {BinaryPlist.ToDebugString(plist)}");
@@ -346,6 +406,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         var onlyStreams = plist is Dictionary<string, object?> d && d.ContainsKey("streams");
         foreach (var s in session.Streams) await DisposeStreamAsync(conn, s);
         session.Streams.Clear();
+        StatusChanged?.Invoke();
         if (!onlyStreams && session.Events is not null)
         {
             conn.Resources.Remove(session.Events);

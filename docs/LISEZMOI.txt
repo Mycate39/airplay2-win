@@ -1,0 +1,31 @@
+AirPlay2Win - récepteur AirPlay 2 audio pour Windows
+====================================================
+
+Installation
+------------
+1. Décompresser le dossier où vous voulez (par exemple Documents\AirPlay2Win).
+2. Lancer AirPlay2Win.exe. Une icône de haut-parleur apparaît près de l'horloge.
+3. Clic sur l'icône > Paramètres > « Pare-feu... » : ouvre les ports nécessaires
+   (Windows demande les droits administrateur, une seule fois).
+
+Utilisation
+-----------
+Sur l'iPhone : Centre de contrôle > icône AirPlay de la carte audio > cocher le PC,
+seul ou en même temps qu'un HomePod. Le son sort sur la sortie choisie dans les paramètres.
+
+Synchronisation avec un HomePod
+-------------------------------
+Elle est automatique (horloge PTP du groupe AirPlay). Si le PC est légèrement décalé
+(sortie HDMI, ampli, enceinte Bluetooth), réglez « Décalage de latence » :
+plus haut si le PC est en retard, plus bas s'il est en avance.
+
+Ports utilisés
+--------------
+TCP 7000 (commandes AirPlay), UDP 319 et 320 (horloge PTP), TCP et UDP 7001 à 7010 (audio).
+
+Fichiers
+--------
+Réglages, identité et journaux : %LOCALAPPDATA%\AirPlay2Win
+Pour désinstaller : décocher « Démarrer avec Windows », quitter, supprimer le dossier
+de l'application et %LOCALAPPDATA%\AirPlay2Win, puis (facultatif) lancer
+  powershell -ExecutionPolicy Bypass -File firewall.ps1 -Remove

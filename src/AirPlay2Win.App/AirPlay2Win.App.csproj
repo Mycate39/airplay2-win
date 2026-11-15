@@ -1,0 +1,32 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>AirPlay2Win</AssemblyName>
+    <RootNamespace>AirPlay2Win.App</RootNamespace>
+    <ApplicationIcon>Assets\app.ico</ApplicationIcon>
+    <Product>AirPlay2Win</Product>
+    <Description>Récepteur AirPlay 2 audio pour Windows</Description>
+    <SatelliteResourceLanguages>fr</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- WPF et WinForms définissent les mêmes noms (Application, MessageBox…) : on garde WPF par défaut. -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Assets\app.ico" LogicalName="app.ico" />
+    <Resource Include="Assets\app.ico" />
+    <Content Include="..\..\scripts\firewall.ps1" Link="firewall.ps1" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\AirPlay2Win.Core\AirPlay2Win.Core.csproj" />
+  </ItemGroup>
+
+</Project>

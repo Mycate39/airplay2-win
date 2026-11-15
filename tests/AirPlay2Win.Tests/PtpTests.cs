@@ -102,4 +102,33 @@ public class PtpTests
         Assert.Equal(10_000_000_000 - off, local);
         Assert.False(clock.TryGetOffset(0x999, out _));
     }
+
+    [Fact]
+    public void Follow_Up_traite_avant_son_Sync_est_quand_meme_apparie()
+    {
+        // Sync (port 319) et Follow_Up (port 320) sont reçus par deux threads : l'ordre de traitement varie.
+        using var clock = new PtpClock();
+        var from = new IPEndPoint(IPAddress.Loopback, 320);
+        const ulong id = 0x42;
+        var now = MonotonicClock.NowNs;
+        for (ushort seq = 0; seq < 6; seq++)
+        {
+            var rx = now - (6 - seq) * 125_000_000L;
+            var fu = Build(PtpMessageType.FollowUp, id, seq, rx + 3_000_000_000);
+            var sync = Build(PtpMessageType.Sync, id, seq, 0, twoStep: true);
+            if (seq % 2 == 0)
+            {
+                clock.Handle(fu, rx + 50_000, from); // Follow_Up d'abord
+                clock.Handle(sync, rx, from);
+            }
+            else
+            {
+                clock.Handle(sync, rx, from);
+                clock.Handle(fu, rx + 50_000, from);
+            }
+        }
+        Assert.True(clock.TryGetOffset(id, out var off));
+        Assert.Equal(3_000_000_000, off);
+        Assert.Contains("6 mesures", clock.DescribeClock(id));
+    }
 }

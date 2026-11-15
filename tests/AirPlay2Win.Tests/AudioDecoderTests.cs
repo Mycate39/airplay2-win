@@ -37,7 +37,7 @@ public class AudioDecoderTests
         Assert.Equal(new byte[] { 0x11, 0x90 }, MfAudioDecoder.AacLcConfig(48000, 2));
     }
 
-    [Fact]
+    [MediaFoundationFact]
     public void Alac_decode_un_sinus_440Hz()
     {
         var (extra, packets) = Load("alac_352_sine440.txt");
@@ -51,7 +51,7 @@ public class AudioDecoderTests
         Assert.InRange(pcm.Max(), 0.05f, 1.0f);
     }
 
-    [Fact]
+    [MediaFoundationFact]
     public void Aac_decode_un_sinus_440Hz()
     {
         var (extra, packets) = Load("aac_lc_sine440.txt");
@@ -64,7 +64,7 @@ public class AudioDecoderTests
         Assert.InRange(f, 430, 450);
     }
 
-    [Fact]
+    [MediaFoundationFact]
     public void Decodeurs_creables_avec_la_config_AirPlay()
     {
         using var alac = MfAudioDecoder.CreateAlac(MfAudioDecoder.AlacConfig());

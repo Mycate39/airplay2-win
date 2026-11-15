@@ -1,0 +1,46 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: write   # nécessaire pour publier une release sur un tag v*
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Tests
+        run: dotnet test --configuration Release --logger "console;verbosity=normal"
+
+      - name: Version
+        id: version
+        shell: pwsh
+        run: |
+          $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}'.TrimStart('v') } else { '0.1.0-ci.${{ github.run_number }}' }
+          "value=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Publication (exe autonome)
+        shell: pwsh
+        run: ./scripts/publish.ps1 -Version '${{ steps.version.outputs.value }}'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AirPlay2Win-${{ steps.version.outputs.value }}-win-x64
+          path: publish/AirPlay2Win/
+
+      - name: Release GitHub
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create '${{ github.ref_name }}' "publish/AirPlay2Win-${{ steps.version.outputs.value }}-win-x64.zip" --title "AirPlay2Win ${{ steps.version.outputs.value }}" --generate-notes

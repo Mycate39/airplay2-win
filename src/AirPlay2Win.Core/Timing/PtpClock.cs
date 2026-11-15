@@ -20,10 +20,25 @@ public sealed class PtpClock : IDisposable
     {
         public readonly object Lock = new();
         public readonly ClockOffsetEstimator Estimator = new();
+        // Sync (port 319) et Follow_Up (port 320) arrivent sur deux threads : l'un ou l'autre peut être
+        // traité en premier. On garde donc en attente les deux, et le second arrivé complète la paire.
         public readonly Dictionary<ushort, (long RxNs, long CorrectionNs)> PendingSyncs = new();
+        public readonly Dictionary<ushort, (long PreciseNs, long CorrectionNs)> PendingFollowUps = new();
         public EndPoint? Source;
         public PtpAnnounce? Announce;
-        public long Syncs, FollowUps, Announces;
+        public long Syncs, FollowUps, Announces, Paired;
+
+        public void Sample(long rxNs, long preciseNs, long syncCorrection, long followUpCorrection)
+        {
+            Estimator.AddSample(rxNs, preciseNs + syncCorrection + followUpCorrection - rxNs);
+            Paired++;
+        }
+
+        public static void Trim<T>(Dictionary<ushort, T> d)
+        {
+            if (d.Count <= 16) return;
+            foreach (var k in d.Keys.Take(d.Count - 16).ToList()) d.Remove(k);
+        }
     }
 
     private readonly ConcurrentDictionary<ulong, ClockState> _clocks = new();
@@ -116,21 +131,30 @@ public sealed class PtpClock : IDisposable
                     state.Syncs++;
                     if (m.TwoStep)
                     {
-                        state.PendingSyncs[m.SequenceId] = (rxNs, m.CorrectionNs);
-                        if (state.PendingSyncs.Count > 16)
-                            foreach (var k in state.PendingSyncs.Keys.Take(state.PendingSyncs.Count - 16).ToList())
-                                state.PendingSyncs.Remove(k);
+                        if (state.PendingFollowUps.Remove(m.SequenceId, out var fu))
+                            state.Sample(rxNs, fu.PreciseNs, m.CorrectionNs, fu.CorrectionNs);
+                        else
+                        {
+                            state.PendingSyncs[m.SequenceId] = (rxNs, m.CorrectionNs);
+                            ClockState.Trim(state.PendingSyncs);
+                        }
                     }
                     else if (m.TimestampNs is { } origin)
                     {
-                        state.Estimator.AddSample(rxNs, origin + m.CorrectionNs - rxNs);
+                        state.Sample(rxNs, origin, m.CorrectionNs, 0);
                     }
                     break;
 
                 case PtpMessageType.FollowUp:
                     state.FollowUps++;
-                    if (m.TimestampNs is { } precise && state.PendingSyncs.Remove(m.SequenceId, out var sync))
-                        state.Estimator.AddSample(sync.RxNs, precise + sync.CorrectionNs + m.CorrectionNs - sync.RxNs);
+                    if (m.TimestampNs is not { } precise) break;
+                    if (state.PendingSyncs.Remove(m.SequenceId, out var sync))
+                        state.Sample(sync.RxNs, precise, sync.CorrectionNs, m.CorrectionNs);
+                    else
+                    {
+                        state.PendingFollowUps[m.SequenceId] = (precise, m.CorrectionNs); // Follow_Up traité avant son Sync
+                        ClockState.Trim(state.PendingFollowUps);
+                    }
                     break;
 
                 case PtpMessageType.Announce:
@@ -178,7 +202,7 @@ public sealed class PtpClock : IDisposable
     {
         if (!_clocks.TryGetValue(clockId, out var s)) return $"{clockId:X16} : jamais vue (aucun Sync reçu ; pare-feu UDP 319/320 ?)";
         lock (s.Lock)
-            return $"{clockId:X16} depuis {s.Source} : {s.Syncs} Sync, {s.FollowUps} Follow_Up, {s.Announces} Announce, " +
+            return $"{clockId:X16} depuis {s.Source} : {s.Syncs} Sync, {s.FollowUps} Follow_Up, {s.Paired} mesures, {s.Announces} Announce, " +
                    $"offset {(s.Estimator.OffsetNs is { } o ? $"{o / 1e6:F3} ms" : "?")}, gigue {s.Estimator.JitterNs / 1e6:F2} ms, " +
                    $"dérive {(s.Estimator.DriftPpm is { } d ? $"{d:F1} ppm" : "?")}";
     }

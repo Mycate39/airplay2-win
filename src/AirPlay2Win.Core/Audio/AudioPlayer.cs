@@ -95,10 +95,15 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
         return (float)Math.Pow(10, db / 20.0);
     }
 
+    /// <summary>Volume local (0..1) réglé dans l'application, appliqué en plus du volume AirPlay.</summary>
+    public float LocalGain { get; set; } = 1f;
+
     public void SetVolume(double airplayDb)
     {
-        lock (_lock) _gain = GainFromAirPlayVolume(airplayDb, VolumeRangeDb);
+        lock (_lock) _gain = GainFromAirPlayVolume(airplayDb, VolumeRangeDb) * LocalGain;
     }
+
+    public bool IsPlaying { get { lock (_lock) return _playing; } }
 
     // ───────────────────────────── entrées ─────────────────────────────
 
@@ -284,6 +289,7 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
                 else if (!_warnedNoClock)
                 {
                     _warnedNoClock = true;
+                    LastSyncErrorMs = null;
                     Log.Warn(_tag, $"Horloge PTP {_anchorClock:X16} indisponible : lecture sur l'horloge locale. {_ptp?.DescribeClock(_anchorClock)}");
                 }
             }
