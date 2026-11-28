@@ -26,7 +26,7 @@ jobs:
         id: version
         shell: pwsh
         run: |
-          $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}'.TrimStart('v') } else { '0.1.0-ci.${{ github.run_number }}' }
+          $v = if ('${{ github.ref_type }}' -eq 'tag') { '${{ github.ref_name }}'.TrimStart('v') } else { '0.1.1-ci.${{ github.run_number }}' }
           "value=$v" >> $env:GITHUB_OUTPUT
 
       - name: Publication (exe autonome)

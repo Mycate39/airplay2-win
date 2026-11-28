@@ -4,6 +4,7 @@ AirPlay2Win - récepteur AirPlay 2 audio pour Windows
 Installation
 ------------
 1. Décompresser le dossier où vous voulez (par exemple Documents\AirPlay2Win).
+   Gardez les fichiers .dll à côté de AirPlay2Win.exe : ils sont nécessaires.
 2. Lancer AirPlay2Win.exe. Une icône de haut-parleur apparaît près de l'horloge.
 3. Clic sur l'icône > Paramètres > « Pare-feu... » : ouvre les ports nécessaires
    (Windows demande les droits administrateur, une seule fois).

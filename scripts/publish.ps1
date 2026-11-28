@@ -5,15 +5,18 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 #>
-param([string]$Version = '0.1.0')
+param([string]$Version = '0.1.1')
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..')
 $out = Join-Path $root 'publish'
 $stage = Join-Path $out 'AirPlay2Win'
 
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
+# Les DLL natives de WPF (wpfgfx_cor3, D3DCompiler_47_cor3…) restent à côté de l'exe : extraites dans
+# %TEMP%\.net, elles peuvent être supprimées par le nettoyage automatique de Windows pendant que
+# l'application tourne, et la fenêtre de paramètres plante alors (DllNotFoundException).
 dotnet publish (Join-Path $root 'src\AirPlay2Win.App\AirPlay2Win.App.csproj') -c Release -r win-x64 --self-contained `
-    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true `
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false -p:EnableCompressionInSingleFile=true `
     -p:DebugType=none -p:Version=$Version -o $stage
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish a échoué" }
 
