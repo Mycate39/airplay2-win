@@ -38,6 +38,9 @@ public partial class App : Application
             ex.Handled = true;
         };
 
+        try { StartupRegistration.RepairIfMoved(); }
+        catch (Exception ex) { Log.Error("app", "Vérification du démarrage automatique", ex); }
+
         Settings = SettingsStore.Load();
         Host = new ReceiverHost(Settings);
         _tray = new TrayIcon(Host, Settings);
