@@ -122,7 +122,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
     {
         p.ExtraLatencyMs = _settings.OutputLatencyMs;
         p.VolumeRangeDb = _settings.VolumeRangeDb;
-        p.LocalGain = (float)(_settings.LocalGainPercent / 100.0);
+        p.LocalGain = Math.Clamp((float)(_settings.LocalGainPercent / 100.0), 0f, AudioPlayer.MaxLocalGain);
         p.SetVolume(_volume);
     }
 

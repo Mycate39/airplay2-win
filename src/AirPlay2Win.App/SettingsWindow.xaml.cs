@@ -93,7 +93,7 @@ public partial class SettingsWindow : Window
         LiveSetting_Changed(sender, e);
     }
 
-    private void UpdateGainLabel() => GainLabel.Text = $"{GainSlider.Value:0} %";
+    private void UpdateGainLabel() => GainLabel.Text = GainSlider.Value > 100 ? $"{GainSlider.Value:0} % ▲" : $"{GainSlider.Value:0} %";
 
     private void LatencySlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
     {

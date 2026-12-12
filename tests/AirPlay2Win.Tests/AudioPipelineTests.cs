@@ -86,6 +86,24 @@ public class AudioPipelineTests
     }
 
     [Fact]
+    public void Limiteur_doux_lineaire_sous_le_coude_et_borne_au_dessus()
+    {
+        Assert.Equal(0.5f, AudioPlayer.SoftLimit(0.5f));
+        Assert.Equal(-0.8f, AudioPlayer.SoftLimit(-0.8f));
+        Assert.InRange(AudioPlayer.SoftLimit(1.0f), 0.9f, 0.999f);
+        Assert.InRange(AudioPlayer.SoftLimit(3.0f), 0.99f, 1f);
+        Assert.Equal(-AudioPlayer.SoftLimit(2.0f), AudioPlayer.SoftLimit(-2.0f));
+        // monotone : un signal plus fort ne sort jamais plus faible
+        var prev = 0f;
+        for (var x = 0f; x <= 4f; x += 0.01f)
+        {
+            var y = AudioPlayer.SoftLimit(x);
+            Assert.True(y >= prev);
+            prev = y;
+        }
+    }
+
+    [Fact]
     public void Volume_AirPlay_vers_gain()
     {
         Assert.Equal(1f, AudioPlayer.GainFromAirPlayVolume(0), 3);

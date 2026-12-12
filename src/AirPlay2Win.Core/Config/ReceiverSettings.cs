@@ -40,7 +40,7 @@ public sealed class ReceiverSettings
     /// </summary>
     public double OutputLatencyMs { get; set; }
 
-    /// <summary>Volume local en % (appliqué en plus du volume de l'iPhone).</summary>
+    /// <summary>Volume local en % (0..300, appliqué en plus du volume de l'iPhone ; au-delà de 100 = amplification avec limiteur).</summary>
     public double LocalGainPercent { get; set; } = 100;
 
     /// <summary>Volume initial proposé à iOS, en dB AirPlay (-30..0, -144 = muet).</summary>

@@ -95,8 +95,26 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
         return (float)Math.Pow(10, db / 20.0);
     }
 
-    /// <summary>Volume local (0..1) réglé dans l'application, appliqué en plus du volume AirPlay.</summary>
+    /// <summary>
+    /// Volume local (0..3) réglé dans l'application, appliqué en plus du volume AirPlay.
+    /// Au-delà de 1 (amplification), un limiteur doux évite la saturation.
+    /// </summary>
     public float LocalGain { get; set; } = 1f;
+
+    public const float MaxLocalGain = 3f;
+    private const float LimiterKnee = 0.8f;
+
+    /// <summary>
+    /// Limiteur doux : linéaire jusqu'à ±0,8, puis courbe tanh qui tend vers ±1 sans jamais l'atteindre
+    /// (pas d'écrêtage brutal quand l'amplification fait dépasser la pleine échelle).
+    /// </summary>
+    public static float SoftLimit(float x)
+    {
+        var a = Math.Abs(x);
+        if (a <= LimiterKnee) return x;
+        var y = LimiterKnee + (1 - LimiterKnee) * MathF.Tanh((a - LimiterKnee) / (1 - LimiterKnee));
+        return x < 0 ? -y : y;
+    }
 
     public void SetVolume(double airplayDb)
     {
@@ -331,7 +349,7 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
             if (repeatOne)
             {
                 // insère une copie de l'échantillon courant sans avancer : retarde la lecture d'1 trame
-                for (var c = 0; c < _channels; c++) buffer[written * _channels + c] = frame[start * _channels + c] * _gain;
+                for (var c = 0; c < _channels; c++) buffer[written * _channels + c] = _gain > 1f ? SoftLimit(frame[start * _channels + c] * _gain) : frame[start * _channels + c] * _gain;
                 written++;
                 _repeated++;
                 repeatOne = false;
@@ -339,8 +357,12 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
             }
 
             var n = Math.Min(frameLen - start, frames - written);
-            for (var i = 0; i < n * _channels; i++)
-                buffer[written * _channels + i] = frame[start * _channels + i] * _gain;
+            if (_gain > 1f)
+                for (var i = 0; i < n * _channels; i++)
+                    buffer[written * _channels + i] = SoftLimit(frame[start * _channels + i] * _gain);
+            else
+                for (var i = 0; i < n * _channels; i++)
+                    buffer[written * _channels + i] = frame[start * _channels + i] * _gain;
             written += n;
             _playPosition += n;
             _framesPlayed += n;

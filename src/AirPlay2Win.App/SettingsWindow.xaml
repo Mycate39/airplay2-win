@@ -23,8 +23,8 @@
 
         <TextBlock Style="{StaticResource Label}" Text="Volume local"/>
         <DockPanel>
-            <TextBlock x:Name="GainLabel" DockPanel.Dock="Right" Width="48" TextAlignment="Right" VerticalAlignment="Center"/>
-            <Slider x:Name="GainSlider" Minimum="0" Maximum="100" TickFrequency="5" IsSnapToTickEnabled="True"
+            <TextBlock x:Name="GainLabel" DockPanel.Dock="Right" Width="60" TextAlignment="Right" VerticalAlignment="Center"/>
+            <Slider x:Name="GainSlider" Minimum="0" Maximum="300" TickFrequency="5" IsSnapToTickEnabled="True"
                     ValueChanged="GainSlider_ValueChanged"/>
         </DockPanel>
         <CheckBox x:Name="IgnoreIphoneVolume" Margin="0,6,0,0" Content="Ignorer le volume de l'iPhone (toujours plein volume)"
