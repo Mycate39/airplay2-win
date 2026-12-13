@@ -5,7 +5,7 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File scripts\publish.ps1
 #>
-param([string]$Version = '0.1.1')
+param([string]$Version = '0.1.2')
 $ErrorActionPreference = 'Stop'
 $root = Resolve-Path (Join-Path $PSScriptRoot '..')
 $out = Join-Path $root 'publish'
