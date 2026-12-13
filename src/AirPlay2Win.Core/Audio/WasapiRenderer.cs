@@ -43,6 +43,28 @@ public sealed class WasapiRenderer : IDisposable
 
     public string DeviceName => _device.FriendlyName;
 
+    /// <summary>
+    /// Sortie choisie dans les réglages, ou sortie par défaut de Windows si elle n'est pas disponible
+    /// (écran éteint, casque débranché) : mieux vaut jouer ailleurs que ne rien jouer.
+    /// </summary>
+    private static MMDevice OpenDevice(MMDeviceEnumerator enumerator, string? deviceId, string tag)
+    {
+        if (deviceId is { Length: > 0 })
+        {
+            try
+            {
+                var d = enumerator.GetDevice(deviceId);
+                if (d.State == DeviceState.Active) return d;
+                Log.Warn(tag, $"Sortie « {d.FriendlyName} » indisponible ({d.State}) : sortie par défaut utilisée");
+            }
+            catch (Exception ex)
+            {
+                Log.Warn(tag, $"Sortie {deviceId} introuvable ({ex.Message}) : sortie par défaut utilisée");
+            }
+        }
+        return enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+    }
+
     public WasapiRenderer(string tag, IScheduledSampleSource source, string? deviceId, double extraLatencyMs)
     {
         _tag = tag;
@@ -52,9 +74,7 @@ public sealed class WasapiRenderer : IDisposable
         _sampleRate = source.WaveFormat.SampleRate;
 
         using var enumerator = new MMDeviceEnumerator();
-        _device = deviceId is { Length: > 0 }
-            ? enumerator.GetDevice(deviceId)
-            : enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+        _device = OpenDevice(enumerator, deviceId, tag);
         _client = _device.AudioClient;
 
         const long bufferDuration100ns = 40 * 10_000; // 40 ms
