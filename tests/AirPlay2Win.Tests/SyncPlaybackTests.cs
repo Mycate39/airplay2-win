@@ -123,6 +123,42 @@ public class SyncPlaybackTests
     }
 
     [Fact]
+    public void FLUSH_apres_l_ancre_garde_la_synchro_des_le_premier_bloc()
+    {
+        // Premier lancement : SETRATEANCHORTIME puis FLUSH, puis les paquets arrivent (démarrage auto).
+        using var clock = ClockWithOffset();
+        const uint firstRtp = 4_000_000_000; // proche du rebouclage 32 bits
+        var p = new AudioPlayer("t", Sr, 2, 0.35, autoStart: true, ptp: clock);
+        var localStart = MonotonicClock.NowNs + 1_000_000_000;
+        p.SetAnchor(ClockId, firstRtp, localStart + OffsetNs);
+        p.Clear(); // FLUSH
+        for (var f = 0; f < 2 * Sr; f += 352)
+        {
+            var frame = new float[352 * 2];
+            for (var i = 0; i < 352; i++) frame[i * 2] = frame[i * 2 + 1] = (f + i) / 1e6f;
+            p.Enqueue(unchecked((uint)(firstRtp + f)), frame);
+        }
+        Assert.True(p.IsPlaying);
+
+        var buf = new float[441 * 2];
+        p.Render(buf, 441, localStart + 500_000_000);
+        Assert.Equal(22050, buf[0] * 1e6, 1.0); // calé sur l'ancre, pas sur le début du tampon
+        Assert.NotNull(p.LastSyncErrorMs);
+    }
+
+    [Fact]
+    public void Avec_PTP_le_demarrage_attend_l_ancre()
+    {
+        using var clock = ClockWithOffset();
+        var p = new AudioPlayer("t", Sr, 2, 0.35, autoStart: true, ptp: clock);
+        var frame = new float[352 * 2];
+        for (var f = 0; f < Sr; f += 352) p.Enqueue((uint)f, frame); // 1 s sans ancre
+        Assert.False(p.IsPlaying);
+        for (var f = Sr; f < 2 * Sr; f += 352) p.Enqueue((uint)f, frame); // au-delà de 1,5 s : repli
+        Assert.True(p.IsPlaying);
+    }
+
+    [Fact]
     public void Sans_horloge_PTP_retombe_sur_la_lecture_locale()
     {
         using var empty = new PtpClock();

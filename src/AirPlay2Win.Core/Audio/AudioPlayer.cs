@@ -19,6 +19,7 @@ namespace AirPlay2Win.Core.Audio;
 public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
 {
     private const double HardThresholdSeconds = 0.015;
+    private const double WaitAnchorMaxSeconds = 1.5;
     private const double DeadBandSeconds = 0.0005;
 
     private readonly object _lock = new();
@@ -150,7 +151,11 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
             }
             _frames[ts] = samples;
 
-            if (!_playing && _autoStart && BufferedFramesUnlocked() >= _startThresholdFrames)
+            // Avec PTP, on attend l'ancre avant de démarrer (sinon la lecture part sans synchro puis saute
+            // quand l'ancre arrive) ; repli au bout de 1,5 s de tampon si elle ne vient jamais.
+            var buffered = BufferedFramesUnlocked();
+            var waitAnchor = _ptp is not null && !_hasAnchor && buffered < WaitAnchorMaxSeconds * SampleRate;
+            if (!_playing && _autoStart && !waitAnchor && buffered >= _startThresholdFrames)
             {
                 _playPosition = _frames.Keys.First();
                 _playing = true;
@@ -222,6 +227,11 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
         }
     }
 
+    /// <summary>
+    /// Vide le tampon (FLUSH). L'ancre est conservée : elle relie la timeline RTP à l'horloge du groupe
+    /// et reste valable. L'iPhone envoie souvent FLUSH juste après SETRATEANCHORTIME au premier lancement ;
+    /// perdre l'ancre faisait démarrer la lecture sans synchro puis sauter ~1 s plus tard (coupure audible).
+    /// </summary>
     public void Clear()
     {
         lock (_lock)
@@ -229,8 +239,7 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
             _frames.Clear();
             _playing = false;
             _playPosition = -1;
-            _lastExtended = -1;
-            _hasAnchor = false;
+            _lastExtended = _hasAnchor ? _anchorRtp : -1; // les prochains paquets s'étendent près de l'ancre
             _synced = false;
             Log.Info(_tag, "Tampon audio vidé");
         }
