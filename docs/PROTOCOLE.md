@@ -186,6 +186,7 @@ Formats (`player.h:154`) : `AAC_44100_F24_2 = 0x16000000`, `AAC_48000_F24_2 = 0x
 * Boucle : pour chaque période, on calcule l'instant local où le prochain échantillon sortira du haut-parleur (`qpcPos` + latence du flux), on le compare à l'instant PTP théorique, et on corrige l'écart :
   * écart > ~5 ms : on saute ou on insère du silence (re-synchronisation dure) ;
   * petit écart / dérive (horloge de la carte son ≠ PTP, typiquement ±50 ppm) : **insertion/suppression d'un échantillon interpolé** tous les N échantillons (comme le « stuffing » de shairport-sync), ou mini-resampler. C'est inaudible sous ~200 ppm.
+* **Calage automatique** des sorties virtuelles (VB-Cable + SpatialHub, Sonar…) : leur retard n'est pas déclaré à Windows. `OutputDelayMonitor` compare le son envoyé à celui capté en loopback sur les sorties matérielles (GCC-PHAT, deux mesures concordantes exigées). Mesuré ici : ≈ 170–177 ms avec SpatialHub, variable d'une ouverture à l'autre.
 * **Décalage manuel en ms** dans l'interface, pour les sorties dont la latence n'est pas mesurable (Bluetooth, HDMI/AVR).
 
 ### 7.5 Volume

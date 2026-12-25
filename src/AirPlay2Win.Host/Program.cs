@@ -15,6 +15,7 @@ for (var i = 0; i < args.Length; i++)
         case "--interface" when i + 1 < args.Length: settings.Interface = args[++i]; break;
         case "--trace": Log.MinimumLevel = LogLevel.Trace; break;
         case "--latency" when i + 1 < args.Length:
+            settings.AutoLatency = false;
             settings.OutputLatencyMs = double.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
         case "--volume-range" when i + 1 < args.Length:
             settings.VolumeRangeDb = double.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;

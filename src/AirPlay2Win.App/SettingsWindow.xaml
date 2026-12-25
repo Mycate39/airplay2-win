@@ -30,7 +30,10 @@
         <CheckBox x:Name="IgnoreIphoneVolume" Margin="0,6,0,0" Content="Ignorer le volume de l'iPhone (toujours plein volume)"
                   Checked="LiveSetting_Changed" Unchecked="LiveSetting_Changed"/>
 
-        <TextBlock Style="{StaticResource Label}" Text="Décalage de latence (ms)"/>
+        <CheckBox x:Name="AutoLatencyBox" Margin="0,14,0,0" Content="Caler le décalage du son automatiquement"
+                  Checked="AutoLatency_Changed" Unchecked="AutoLatency_Changed"
+                  ToolTip="Mesure le retard ajouté par une sortie virtuelle (SpatialHub, Sonar…) en comparant le son envoyé à celui qui arrive à l'écran ou au casque. N'utilise pas le micro."/>
+        <TextBlock x:Name="LatencyLabel" Style="{StaticResource Label}" Text="Décalage de latence (ms)"/>
         <DockPanel>
             <TextBox x:Name="LatencyBox" DockPanel.Dock="Right" Width="56" Margin="8,0,0,0" TextAlignment="Right"
                      LostFocus="LatencyBox_LostFocus" KeyDown="LatencyBox_KeyDown"/>
@@ -38,7 +41,7 @@
                     ValueChanged="LatencySlider_ValueChanged"/>
         </DockPanel>
         <TextBlock Style="{StaticResource Hint}"
-                   Text="Pour la synchro avec un HomePod : augmente si le PC est en retard, diminue s'il est en avance. Utile surtout en HDMI, sur un ampli ou en Bluetooth."/>
+                   Text="Pour la synchro avec un HomePod : augmente si le PC est en retard, diminue s'il est en avance. Le calage automatique ne voit pas le retard propre à l'écran, à l'ampli ou au Bluetooth : règle-le ici."/>
 
         <TextBlock Style="{StaticResource Label}" Text="Interface réseau"/>
         <ComboBox x:Name="InterfaceBox" DisplayMemberPath="Name"/>

@@ -35,8 +35,8 @@ public partial class SettingsWindow : Window
         LoadInterfaces();
         GainSlider.Value = settings.LocalGainPercent;
         IgnoreIphoneVolume.IsChecked = settings.VolumeRangeDb <= 0;
-        LatencySlider.Value = settings.OutputLatencyMs;
-        LatencyBox.Text = settings.OutputLatencyMs.ToString("0", CultureInfo.InvariantCulture);
+        AutoLatencyBox.IsChecked = settings.AutoLatency;
+        ShowLatency();
         StartupBox.IsChecked = StartupRegistration.IsEnabled;
         UpdateGainLabel();
         _loading = false;
@@ -81,7 +81,7 @@ public partial class SettingsWindow : Window
         StatusText.Text = TrayIcon.StatusText(_host, out _);
         var snap = _host.Snapshot();
         StatusDetail.Text = snap?.Sessions.FirstOrDefault(s => s.Stream is not null) is { } s
-            ? $"{s.Stream} — tampon {s.BufferedSeconds:F1} s"
+            ? $"{s.Stream} — tampon {s.BufferedSeconds:F1} s{(s.AutoLatency is { } a ? $"\nCalage automatique : {a}" : "")}"
             : snap is null ? "" : $"Visible sous le nom « {snap.Name} » sur le réseau.";
     }
 
@@ -99,6 +99,24 @@ public partial class SettingsWindow : Window
     {
         if (!_loading) LatencyBox.Text = LatencySlider.Value.ToString("0", CultureInfo.InvariantCulture);
         LiveSetting_Changed(sender, e);
+    }
+
+    /// <summary>Le curseur montre le décalage du mode choisi : chaque mode garde le sien.</summary>
+    private void AutoLatency_Changed(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        _settings.AutoLatency = AutoLatencyBox.IsChecked == true;
+        _loading = true;
+        ShowLatency();
+        _loading = false;
+        LiveSetting_Changed(sender, e);
+    }
+
+    private void ShowLatency()
+    {
+        LatencyLabel.Text = _settings.AutoLatency ? "Réglage fin, en plus du calage automatique (ms)" : "Décalage de latence (ms)";
+        LatencySlider.Value = _settings.ManualLatencyMs;
+        LatencyBox.Text = LatencySlider.Value.ToString("0", CultureInfo.InvariantCulture);
     }
 
     private void LatencyBox_KeyDown(object sender, KeyEventArgs e)
@@ -120,7 +138,7 @@ public partial class SettingsWindow : Window
         if (_loading) return;
         _settings.LocalGainPercent = GainSlider.Value;
         _settings.VolumeRangeDb = IgnoreIphoneVolume.IsChecked == true ? 0 : AirPlay2Win.Core.Audio.AudioPlayer.DefaultVolumeRangeDb;
-        _settings.OutputLatencyMs = LatencySlider.Value;
+        _settings.ManualLatencyMs = LatencySlider.Value;
         _host.ApplyLive();
         TrySave();
     }

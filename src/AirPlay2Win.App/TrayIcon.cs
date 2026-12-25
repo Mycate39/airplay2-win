@@ -80,6 +80,11 @@ public sealed class TrayIcon : IDisposable
         if (playing is not null)
         {
             var sync = playing.SyncErrorMs is { } ms ? $", synchro {ms:+0.00;-0.00} ms" : snap.PtpRunning ? ", ⚠ pas encore synchronisé" : ", sans synchro PTP";
+            if (playing.CatchUpSeconds is { } left)
+            {
+                shortText = "attente de la suite du morceau";
+                return $"⏳ « {playing.Client} » renvoie le début du morceau : le son arrive (encore {(int)left / 60} min {(int)left % 60:00} s de musique à passer)";
+            }
             shortText = $"lecture depuis {playing.Client}";
             return $"▶ Lecture depuis « {playing.Client} »{sync}";
         }

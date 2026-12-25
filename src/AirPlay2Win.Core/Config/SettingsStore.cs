@@ -15,8 +15,11 @@ public static class SettingsStore
         path ??= DefaultPath;
         try
         {
-            if (File.Exists(path) && JsonSerializer.Deserialize<ReceiverSettings>(File.ReadAllText(path), Options) is { } s)
+            if (File.Exists(path) && File.ReadAllText(path) is var json
+                && JsonSerializer.Deserialize<ReceiverSettings>(json, Options) is { } s)
             {
+                // Réglages d'avant le calage automatique : un décalage déjà réglé à l'oreille reste en vigueur.
+                if (s.OutputLatencyMs != 0 && !json.Contains($"\"{nameof(ReceiverSettings.AutoLatency)}\"")) s.AutoLatency = false;
                 if (string.IsNullOrWhiteSpace(s.Name)) s.Name = Environment.MachineName;
                 return s;
             }

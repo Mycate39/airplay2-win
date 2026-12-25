@@ -26,6 +26,7 @@ Sur l'iPhone : Centre de contrôle → icône AirPlay de la carte audio → coch
 | Sortie audio | Périphérique Windows utilisé (défaut, casque, HDMI…) |
 | Volume local | Volume propre au PC, en plus de celui de l'iPhone |
 | Ignorer le volume de l'iPhone | Toujours plein volume sur le PC |
+| Calage automatique | Mesure et compense le retard d'une sortie virtuelle (SpatialHub, Sonar, VB-Cable) en comparant le son envoyé à celui qui arrive à l'écran ou au casque. Sans micro. |
 | Décalage de latence | Compense ce que Windows ne mesure pas (HDMI, ampli, Bluetooth). Plus haut si le PC est en retard sur le HomePod. |
 | Interface réseau | Automatique par défaut (les cartes virtuelles VirtualBox/Hyper-V sont écartées) |
 | Démarrer avec Windows | Lancement à l'ouverture de session (registre utilisateur, sans droits admin) |

@@ -4,7 +4,14 @@ using System.Security.Cryptography;
 namespace AirPlay2Win.Core.Audio;
 
 /// <summary>Paquet audio RTP déchiffré.</summary>
-public readonly record struct RtpAudioPacket(ushort Sequence, uint Timestamp, uint Ssrc, byte PayloadType, bool Marker, byte[] Payload);
+public readonly record struct RtpAudioPacket(ushort Sequence, uint Timestamp, uint Ssrc, byte PayloadType, bool Marker, byte[] Payload)
+{
+    /// <summary>
+    /// Flux buffered : numéro de séquence sur 24 bits, dont l'octet « marqueur + type » du RTP est le poids fort
+    /// (celui des champs flushFromSeq et flushUntilSeq).
+    /// </summary>
+    public int Sequence24 => ((Marker ? 0x80 : 0) | PayloadType) << 16 | Sequence;
+}
 
 /// <summary>
 /// Déchiffrement des paquets audio AirPlay 2 (flux realtime et buffered) :

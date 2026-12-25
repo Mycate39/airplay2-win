@@ -26,6 +26,7 @@ public sealed class WasapiRenderer : IAudioOutput
 {
     private readonly string _tag;
     private readonly IScheduledSampleSource _source;
+    private readonly OutputDelayMonitor? _delay;
     private readonly MMDevice _device;
     private readonly AudioClient _client;
     private readonly AudioRenderClient _render;
@@ -69,10 +70,11 @@ public sealed class WasapiRenderer : IAudioOutput
         return def.ID;
     }
 
-    public WasapiRenderer(string tag, IScheduledSampleSource source, string deviceId, double extraLatencyMs)
+    public WasapiRenderer(string tag, IScheduledSampleSource source, string deviceId, double extraLatencyMs, OutputDelayMonitor? delay = null)
     {
         _tag = tag;
         _source = source;
+        _delay = delay;
         ExtraLatencyMs = extraLatencyMs;
         _channels = source.WaveFormat.Channels;
         _sampleRate = source.WaveFormat.SampleRate;
@@ -90,10 +92,12 @@ public sealed class WasapiRenderer : IAudioOutput
         _bufferFrames = _client.BufferSize;
         _render = _client.AudioRenderClient;
         _clock = _client.AudioClockClient;
+        _delay?.DeviceOpened(_device, _sampleRate);
 
         Log.Info(_tag, $"Sortie « {_device.FriendlyName} » : WASAPI partagé, flux {_sampleRate} Hz → moteur {_client.MixFormat.SampleRate} Hz, " +
                        $"tampon {_bufferFrames * 1000 / _sampleRate} ms, latence du flux {_client.StreamLatency / 10_000.0:F1} ms, " +
-                       $"latence supplémentaire {ExtraLatencyMs:F0} ms");
+                       $"latence supplémentaire {ExtraLatencyMs:F0} ms" +
+                       (_delay is { Enabled: true } ? $", retard automatique {_delay.DelayMs:F1} ms" : ""));
 
         _thread = new Thread(Loop) { IsBackground = true, Priority = ThreadPriority.Highest, Name = "wasapi-render" };
         _thread.Start();
@@ -132,8 +136,9 @@ public sealed class WasapiRenderer : IAudioOutput
         var frames = _bufferFrames - _client.CurrentPadding;
         if (frames <= 0) return;
 
-        var heardAt = PredictHeardTimeNs(_framesWritten) + (long)(ExtraLatencyMs * 1_000_000);
-        _source.Render(temp, frames, heardAt);
+        var declared = PredictHeardTimeNs(_framesWritten);
+        _source.Render(temp, frames, declared + (long)((ExtraLatencyMs + (_delay?.DelayMs ?? 0)) * 1_000_000));
+        _delay?.OnRendered(temp, frames, _channels, _framesWritten, declared);
 
         var ptr = _render.GetBuffer(frames);
         Marshal.Copy(temp, 0, ptr, frames * _channels);

@@ -20,7 +20,7 @@ public sealed record StreamFormat(int Type, int CompressionType, long AudioForma
 }
 
 /// <summary>Options de sortie communes aux flux.</summary>
-public sealed record AudioOutputOptions(string? DeviceId, double Volume, double VolumeRangeDb, double ExtraLatencyMs, PtpClock? Ptp);
+public sealed record AudioOutputOptions(string? DeviceId, double Volume, double VolumeRangeDb, double ExtraLatencyMs, bool AutoLatency, PtpClock? Ptp);
 
 /// <summary>Base commune : déchiffrement → décodage → lecture.</summary>
 public abstract class AudioStream : IAsyncDisposable
@@ -56,7 +56,7 @@ public abstract class AudioStream : IAsyncDisposable
         Player = new AudioPlayer(tag, format.SampleRate, format.Channels, startThresholdSeconds: 0.35, autoStart, output.Ptp);
         Player.VolumeRangeDb = output.VolumeRangeDb;
         Player.SetVolume(output.Volume);
-        Player.Open(output.DeviceId, output.ExtraLatencyMs);
+        Player.Open(output.DeviceId, output.ExtraLatencyMs, output.AutoLatency);
 
         _control = ports.BindUdp("controlPort");
         _controlLoop = Task.Run(() => ControlLoopAsync(Cts.Token));
@@ -91,7 +91,7 @@ public abstract class AudioStream : IAsyncDisposable
             if (DecodeFailures++ < 5) Log.Error(Tag, $"Décodage impossible (seq={rtp.Sequence})", ex);
             return;
         }
-        Player.Enqueue(rtp.Timestamp, pcm);
+        Player.Enqueue(rtp.Timestamp, pcm, Format.Type == StreamFormat.TypeBuffered ? rtp.Sequence24 : -1);
     }
 
     /// <summary>

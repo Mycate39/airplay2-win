@@ -40,9 +40,26 @@ public sealed class ReceiverSettings
     /// </summary>
     public double OutputLatencyMs { get; set; }
 
+    /// <summary>
+    /// Mesurer et compenser tout seul le retard des sorties virtuelles (cf. OutputDelayMonitor).
+    /// <see cref="AutoLatencyTrimMs"/> remplace alors <see cref="OutputLatencyMs"/>, qui est conservé pour le mode manuel.
+    /// </summary>
+    public bool AutoLatency { get; set; } = true;
+
+    /// <summary>Réglage fin (ms) ajouté au retard mesuré : traitement de l'écran ou de l'ampli, invisible pour Windows.</summary>
+    public double AutoLatencyTrimMs { get; set; }
+
+    /// <summary>Décalage manuel du mode en cours (ms).</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public double ManualLatencyMs
+    {
+        get => AutoLatency ? AutoLatencyTrimMs : OutputLatencyMs;
+        set { if (AutoLatency) AutoLatencyTrimMs = value; else OutputLatencyMs = value; }
+    }
+
     /// <summary>Volume local en % (0..300, appliqué en plus du volume de l'iPhone ; au-delà de 100 = amplification avec limiteur).</summary>
     public double LocalGainPercent { get; set; } = 100;
 
-    /// <summary>Volume initial proposé à iOS, en dB AirPlay (-30..0, -144 = muet).</summary>
+    /// <summary>Volume proposé à iOS au tout premier lancement (ensuite : dernier volume reçu, cf. LastVolume), en dB AirPlay (-30..0, -144 = muet).</summary>
     public double InitialVolume { get; set; } = -15.0;
 }

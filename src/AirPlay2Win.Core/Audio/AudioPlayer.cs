@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using AirPlay2Win.Core.Logging;
 using AirPlay2Win.Core.Timing;
 using NAudio.Wave;
@@ -25,13 +26,16 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
     private const double DeadBandSeconds = 0.0005;
 
     private readonly object _lock = new();
-    private readonly SortedDictionary<long, float[]> _frames = new();
+    private readonly record struct Frame(float[] Samples, int Sequence); // Sequence : 24 bits, -1 si inconnue
+    private readonly SortedDictionary<long, Frame> _frames = new();
+    private readonly List<(int? From, int Until)> _pendingFlushes = new();
     private readonly string _tag;
     private readonly int _channels;
     private readonly int _startThresholdFrames;
     private readonly bool _autoStart;
     private readonly PtpClock? _ptp;
     private OutputFollower? _output;
+    private OutputDelayMonitor? _delay;
 
     private long _lastExtended = -1;
     private long _playPosition = -1;
@@ -47,6 +51,11 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
     private bool _synced;
     private int _settleFrames; // > 0 : trames restantes avant le recalage fin qui suit un changement de sortie
     private bool _warnedNoClock;
+
+    // rattrapage : l'iPhone renvoie parfois le morceau depuis son début quand le PC rejoint la lecture
+    private const int CatchUpMinPackets = 100;
+    private int _lateRun;
+    private long _lateRunStart, _lateRunRemaining;
 
     // statistiques
     private long _framesPlayed, _silenceFrames, _gapFrames, _lateDropped, _skipped, _repeated, _hardResyncs;
@@ -71,12 +80,13 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
         _lastFrame = new float[channels];
     }
 
-    public void Open(string? deviceId, double extraLatencyMs)
+    public void Open(string? deviceId, double extraLatencyMs, bool autoLatency = false)
     {
+        _delay = new OutputDelayMonitor(_tag, autoLatency);
         if (deviceId is { Length: > 0 } && WasapiRenderer.ResolveDeviceId(deviceId) != deviceId)
             Log.Warn(_tag, "Sortie choisie indisponible : sortie par défaut utilisée");
         _output = new OutputFollower(_tag, () => WasapiRenderer.ResolveDeviceId(deviceId),
-            (id, latency) => new WasapiRenderer(_tag, this, id, latency), Resync, extraLatencyMs);
+            (id, latency) => new WasapiRenderer(_tag, this, id, latency, _delay), Resync, extraLatencyMs);
         _output.StartWatching();
     }
 
@@ -95,6 +105,15 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
         get => _output?.ExtraLatencyMs ?? 0;
         set { if (_output is not null) _output.ExtraLatencyMs = value; }
     }
+
+    /// <summary>Mesure et compense tout seul le retard des sorties virtuelles (en plus de <see cref="ExtraLatencyMs"/>).</summary>
+    public bool AutoLatency
+    {
+        get => _delay?.Enabled ?? false;
+        set { if (_delay is not null) _delay.Enabled = value; }
+    }
+
+    public string? AutoLatencyStatus => _delay?.Describe();
 
     // ───────────────────────────── volume ─────────────────────────────
 
@@ -155,18 +174,32 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
     /// <summary>Étend sans faire avancer la référence (pour une ancre ou un flush).</summary>
     private long ExtendNear(uint ts) => _lastExtended < 0 ? ts : _lastExtended + (int)(ts - (uint)_lastExtended);
 
-    public void Enqueue(uint rtpTimestamp, float[] samples)
+    /// <param name="sequence">Numéro de séquence sur 24 bits (flux buffered), pour appliquer les FLUSHBUFFERED ; -1 si inconnu.</param>
+    public void Enqueue(uint rtpTimestamp, float[] samples, int sequence = -1)
     {
         if (samples.Length == 0) return;
         lock (_lock)
         {
+            if (sequence >= 0 && _pendingFlushes.Count > 0)
+            {
+                // Les paquets arrivent dans l'ordre (TCP) : une demande est finie dès qu'on dépasse sa borne.
+                _pendingFlushes.RemoveAll(f => SeqDiff(sequence, f.Until) >= 0);
+                if (_pendingFlushes.Any(f => InFlush(sequence, f.From, f.Until))) return;
+            }
             var ts = Extend(rtpTimestamp);
             if (_playPosition >= 0 && ts + samples.Length / _channels <= _playPosition)
             {
                 _lateDropped++;
+                if (_lateRun++ == 0) _lateRunStart = Stopwatch.GetTimestamp();
+                _lateRunRemaining = _playPosition - ts;
+                if (_lateRun == CatchUpMinPackets)
+                    Log.Info(_tag, $"L'émetteur renvoie du son déjà passé ({_lateRunRemaining / SampleRate} s avant la position de lecture) : silence en attendant la suite");
                 return;
             }
-            _frames[ts] = samples;
+            if (_lateRun >= CatchUpMinPackets)
+                Log.Info(_tag, $"Rattrapage terminé : {_lateRun} blocs déjà passés reçus en {Stopwatch.GetElapsedTime(_lateRunStart).TotalSeconds:F1} s");
+            _lateRun = 0;
+            _frames[ts] = new Frame(samples, sequence);
 
             // Avec PTP, on attend l'ancre avant de démarrer (sinon la lecture part sans synchro puis saute
             // quand l'ancre arrive) ; repli au bout de 1,5 s de tampon si elle ne vient jamais.
@@ -244,6 +277,41 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
         }
     }
 
+    /// <summary>Écart signé entre deux numéros de séquence de 24 bits.</summary>
+    private static int SeqDiff(int a, int b) => ((a - b) << 8) >> 8;
+
+    private static bool InFlush(int seq, int? from, int until) =>
+        seq >= 0 && SeqDiff(seq, until) < 0 && (from is not { } f || SeqDiff(seq, f) >= 0);
+
+    /// <summary>
+    /// FLUSHBUFFERED : les paquets <paramref name="fromSequence"/> (compris) à <paramref name="untilSequence"/> (exclu)
+    /// sont annulés, y compris ceux qui ne sont pas encore arrivés.
+    /// Avec une borne de début, c'est un remplacement de la suite (file d'attente modifiée…) : on continue à jouer
+    /// ce qui précède, et l'émetteur renvoie la nouvelle suite à partir de l'horodatage de début. Constaté le
+    /// 25/12/2026 : le paquet untilSequence porte exactement l'horodatage flushFromTS.
+    /// Sans borne de début, tout ce qui précède est annulé (saut, changement de morceau).
+    /// </summary>
+    public void FlushSequences(int? fromSequence, int untilSequence, uint untilTimestamp)
+    {
+        lock (_lock)
+        {
+            var drop = _frames.Where(kv => InFlush(kv.Value.Sequence, fromSequence, untilSequence)).Select(kv => kv.Key).ToList();
+            foreach (var k in drop) _frames.Remove(k);
+            _pendingFlushes.Add((fromSequence, untilSequence));
+            if (fromSequence is null)
+            {
+                // En pause, la prochaine ancre dira où reprendre : d'ici là, ne pas juger « en retard » les
+                // paquets du nouveau morceau, dont l'horodatage est sans rapport avec l'ancien.
+                if (!_playing) _playPosition = -1;
+                else if (ExtendNear(untilTimestamp) is var ts && _playPosition >= 0 && _playPosition < ts) _playPosition = ts;
+                _synced = false;
+                _lateRun = 0;
+            }
+            Log.Info(_tag, $"Flush {(fromSequence is null ? "complet" : "de la suite")} jusqu'au paquet {untilSequence} : {drop.Count} trames supprimées, " +
+                           $"{BufferedFramesUnlocked() * 1000 / SampleRate} ms conservées");
+        }
+    }
+
     /// <summary>
     /// Vide le tampon (FLUSH). L'ancre est conservée : elle relie la timeline RTP à l'horloge du groupe
     /// et reste valable. L'iPhone envoie souvent FLUSH juste après SETRATEANCHORTIME au premier lancement ;
@@ -254,12 +322,22 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
         lock (_lock)
         {
             _frames.Clear();
+            _pendingFlushes.Clear();
             _playing = false;
             _playPosition = -1;
+            _lateRun = 0;
             _lastExtended = _hasAnchor ? _anchorRtp : -1; // les prochains paquets s'étendent près de l'ancre
             _synced = false;
             Log.Info(_tag, "Tampon audio vidé");
         }
+    }
+
+    /// <summary>
+    /// Secondes de musique déjà passée qu'il reste à recevoir avant que le son reprenne, ou null en temps normal.
+    /// </summary>
+    public double? CatchUpSeconds
+    {
+        get { lock (_lock) return _playing && _frames.Count == 0 && _lateRun >= CatchUpMinPackets ? _lateRunRemaining / (double)SampleRate : null; }
     }
 
     public double BufferedSeconds
@@ -272,12 +350,12 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
         if (_frames.Count == 0) return 0;
         var first = _playPosition >= 0 ? Math.Max(_playPosition, _frames.Keys.First()) : _frames.Keys.First();
         var lastKey = _frames.Keys.Last();
-        return Math.Max(0, lastKey + _frames[lastKey].Length / _channels - first);
+        return Math.Max(0, lastKey + _frames[lastKey].Samples.Length / _channels - first);
     }
 
     private void DropBeforeUnlocked(long ts)
     {
-        var drop = _frames.Where(kv => kv.Key + kv.Value.Length / _channels <= ts).Select(kv => kv.Key).ToList();
+        var drop = _frames.Where(kv => kv.Key + kv.Value.Samples.Length / _channels <= ts).Select(kv => kv.Key).ToList();
         foreach (var k in drop) _frames.Remove(k);
     }
 
@@ -358,11 +436,17 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
             if (!_playing || _frames.Count == 0)
             {
                 Array.Clear(buffer, written * _channels, (frames - written) * _channels);
-                if (_playing) _silenceFrames += frames - written;
+                if (_playing)
+                {
+                    _silenceFrames += frames - written;
+                    // Calé sur l'horloge du groupe, le temps continue de passer même sans son : la lecture
+                    // reprend ainsi exactement au bon endroit.
+                    if (_synced) _playPosition += frames - written;
+                }
                 return;
             }
 
-            var (key, frame) = _frames.First();
+            var (key, (frame, _)) = _frames.First();
             var frameLen = frame.Length / _channels;
             if (key + frameLen <= _playPosition)
             {
@@ -431,5 +515,7 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
     {
         _output?.Dispose();
         _output = null;
+        _delay?.Dispose();
+        _delay = null;
     }
 }

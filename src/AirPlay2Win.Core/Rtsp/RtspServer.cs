@@ -28,6 +28,9 @@ public sealed class RtspConnection
     /// </summary>
     public Crypto.HapCipher? PendingCipher { get; set; }
 
+    /// <summary>Vrai si l'émetteur a disparu sans fermer la connexion (Wi-Fi coupé…).</summary>
+    public bool Lost { get; internal set; }
+
     /// <summary>Ressources liées à la connexion (canal d'événements…), libérées à sa fermeture.</summary>
     public List<IAsyncDisposable> Resources { get; } = new();
 
@@ -84,6 +87,7 @@ public sealed class RtspServer : IAsyncDisposable
     private async Task HandleClientAsync(TcpClient client, CancellationToken ct)
     {
         client.NoDelay = true;
+        EnableKeepAlive(client.Client);
         var conn = new RtspConnection
         {
             Remote = Normalize((IPEndPoint)client.Client.RemoteEndPoint!),
@@ -129,7 +133,11 @@ public sealed class RtspServer : IAsyncDisposable
             }
         }
         catch (OperationCanceledException) { }
-        catch (IOException) { /* fermeture côté iPhone */ }
+        catch (IOException ex)
+        {
+            conn.Lost = true;
+            Log.Warn(conn.Tag, $"Émetteur perdu sans fermeture propre : {(ex.InnerException as SocketException)?.SocketErrorCode.ToString() ?? ex.Message}");
+        }
         catch (System.Security.Cryptography.CryptographicException ex)
         {
             Log.Error(conn.Tag, "Déchiffrement impossible (clé ou compteur faux ?)", ex);
@@ -148,6 +156,19 @@ public sealed class RtspServer : IAsyncDisposable
             client.Dispose();
             Log.Info(conn.Tag, "Connexion fermée");
         }
+    }
+
+    /// <summary>
+    /// Sans trafic pendant 10 s, Windows sonde l'émetteur (4 essais, toutes les 2 s) et ferme la connexion s'il ne
+    /// répond plus. Sinon une coupure Wi-Fi laisse une session morte, qui paraît connectée indéfiniment.
+    /// Une coupure de quelques secondes est tolérée.
+    /// </summary>
+    internal static void EnableKeepAlive(Socket socket)
+    {
+        socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+        socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 10);
+        socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 2);
+        socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 4);
     }
 
     private async Task<RtspResponse> DispatchAsync(RtspConnection conn, RtspRequest request)

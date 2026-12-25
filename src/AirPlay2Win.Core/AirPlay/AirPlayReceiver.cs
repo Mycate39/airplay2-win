@@ -23,6 +23,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
     private readonly ulong _features = AirPlayFeatures.Default;
     private readonly PortAllocator _ports;
     private readonly PtpClock _ptp = new();
+    private readonly LastVolume _lastVolume = new();
 
     private RtspServer? _server;
     private MdnsService? _airplayService;
@@ -34,7 +35,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         _identity = identity;
         _iface = iface;
         _ports = new PortAllocator(settings.DynamicPortFirst, settings.DynamicPortLast);
-        _volume = settings.InitialVolume;
+        _volume = _lastVolume.Load() ?? settings.InitialVolume;
     }
 
     /// <summary>Nom d'instance mDNS (les points casseraient le nom DNS).</summary>
@@ -84,16 +85,38 @@ public sealed class AirPlayReceiver : IAsyncDisposable
     {
         public ValueTask DisposeAsync()
         {
-            owner._sessions.TryRemove(conn, out _);
+            owner._sessions.TryRemove(conn, out var session);
+            if (conn.Lost && session is { Streams.Count: > 0 }) _ = Task.Run(owner.ReannounceAsync);
             owner.StatusChanged?.Invoke();
             return ValueTask.CompletedTask;
         }
     }
 
+    private readonly SemaphoreSlim _announceGate = new(1, 1);
+    private bool _disposed;
+
+    /// <summary>
+    /// Après la perte d'un émetteur en pleine lecture (Wi-Fi coupé), retire puis refait l'annonce mDNS :
+    /// l'iPhone oublie l'ancienne entrée et peut se reconnecter. Rien si une autre session est ouverte.
+    /// </summary>
+    private async Task ReannounceAsync()
+    {
+        await _announceGate.WaitAsync();
+        try
+        {
+            if (_disposed || !_sessions.IsEmpty || _airplayService is null || _raopService is null) return;
+            Log.Info("recepteur", "Émetteur perdu : nouvelle annonce sur le réseau");
+            await _airplayService.UpdateAsync(TxtRecords.AirPlay(_identity, _settings, _features));
+            await _raopService.UpdateAsync(TxtRecords.Raop(_identity, _settings, _features));
+        }
+        catch (Exception ex) { Log.Error("recepteur", "Nouvelle annonce impossible", ex); }
+        finally { _announceGate.Release(); }
+    }
+
     /// <summary>Déclenché quand une session démarre, change ou se termine (pour l'interface).</summary>
     public event Action? StatusChanged;
 
-    public sealed record SessionInfo(string Client, string Remote, bool Paired, string? Stream, bool Playing, double? SyncErrorMs, double BufferedSeconds);
+    public sealed record SessionInfo(string Client, string Remote, bool Paired, string? Stream, bool Playing, double? SyncErrorMs, double BufferedSeconds, string? AutoLatency, double? CatchUpSeconds);
     public sealed record Snapshot(string Name, bool PtpRunning, IReadOnlyList<SessionInfo> Sessions);
 
     /// <summary>État courant, pour l'interface (lecture seule).</summary>
@@ -104,7 +127,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
             var (conn, s) = (kv.Key, kv.Value);
             var stream = s.Streams.FirstOrDefault();
             return new SessionInfo(conn.ClientName ?? conn.Remote.Address.ToString(), conn.Remote.ToString(), s.SharedSecret is not null,
-                stream?.Description, stream?.Player.IsPlaying ?? false, stream?.Player.LastSyncErrorMs, stream?.Player.BufferedSeconds ?? 0);
+                stream?.Description, stream?.Player.IsPlaying ?? false, stream?.Player.LastSyncErrorMs, stream?.Player.BufferedSeconds ?? 0, stream?.Player.AutoLatencyStatus, stream?.Player.CatchUpSeconds);
         }).ToList();
         return new Snapshot(_settings.Name, _ptp.IsRunning, list);
     }
@@ -115,12 +138,13 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         foreach (var s in _sessions.Values)
             foreach (var st in s.Streams)
                 ApplyPlayerSettings(st.Player);
-        Log.Info("recepteur", $"Réglages appliqués : latence {_settings.OutputLatencyMs:F0} ms, volume local {_settings.LocalGainPercent:F0} %, plage {_settings.VolumeRangeDb:F0} dB");
+        Log.Info("recepteur", $"Réglages appliqués : latence {_settings.ManualLatencyMs:F0} ms{(_settings.AutoLatency ? " + automatique" : "")}, volume local {_settings.LocalGainPercent:F0} %, plage {_settings.VolumeRangeDb:F0} dB");
     }
 
     private void ApplyPlayerSettings(AudioPlayer p)
     {
-        p.ExtraLatencyMs = _settings.OutputLatencyMs;
+        p.ExtraLatencyMs = _settings.ManualLatencyMs;
+        p.AutoLatency = _settings.AutoLatency;
         p.VolumeRangeDb = _settings.VolumeRangeDb;
         p.LocalGain = Math.Clamp((float)(_settings.LocalGainPercent / 100.0), 0f, AudioPlayer.MaxLocalGain);
         p.SetVolume(_volume);
@@ -309,7 +333,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
     }
 
     private AudioOutputOptions OutputOptions =>
-        new(_settings.OutputDeviceId, _volume, _settings.VolumeRangeDb, _settings.OutputLatencyMs, _ptp.IsRunning ? _ptp : null);
+        new(_settings.OutputDeviceId, _volume, _settings.VolumeRangeDb, _settings.ManualLatencyMs, _settings.AutoLatency, _ptp.IsRunning ? _ptp : null);
 
     private static async Task DisposeStreamAsync(RtspConnection conn, AudioStream stream)
     {
@@ -350,7 +374,11 @@ public sealed class AirPlayReceiver : IAsyncDisposable
         var p = req.ReadPlist() as Dictionary<string, object?>;
         Log.Info(conn.Tag, $"FLUSHBUFFERED {BinaryPlist.ToDebugString(p)}");
         if (p?.GetValueOrDefault("flushUntilTS") is long until)
-            foreach (var s in SessionOf(conn).Streams) s.Player.FlushUntil((uint)until);
+            foreach (var s in SessionOf(conn).Streams)
+                if (p.GetValueOrDefault("flushUntilSeq") is long untilSeq)
+                    s.Player.FlushSequences((int?)(p.GetValueOrDefault("flushFromSeq") as long?), (int)untilSeq, (uint)until);
+                else
+                    s.Player.FlushUntil((uint)until);
         return RtspResponse.Ok();
     }
 
@@ -389,6 +417,7 @@ public sealed class AirPlayReceiver : IAsyncDisposable
                 double.TryParse(text["volume:".Length..].Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v))
             {
                 _volume = v;
+                _lastVolume.Set(v);
                 foreach (var s in SessionOf(conn).Streams) s.Player.SetVolume(v);
                 Log.Info(conn.Tag, $"Volume {v:F1} dB AirPlay → gain {AudioPlayer.GainFromAirPlayVolume(v, _settings.VolumeRangeDb):F3}");
             }
@@ -518,9 +547,13 @@ public sealed class AirPlayReceiver : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         Log.Info("recepteur", "Arrêt…");
+        await _announceGate.WaitAsync(); // laisse finir une annonce en cours
+        _disposed = true;
+        _announceGate.Release();
         if (_raopService is not null) await _raopService.DisposeAsync();
         if (_airplayService is not null) await _airplayService.DisposeAsync();
         if (_server is not null) await _server.DisposeAsync();
         _ptp.Dispose();
+        _lastVolume.Dispose();
     }
 }

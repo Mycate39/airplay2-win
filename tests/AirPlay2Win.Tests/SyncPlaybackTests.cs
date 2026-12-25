@@ -106,6 +106,116 @@ public class SyncPlaybackTests
         Assert.NotNull(p.LastSyncErrorMs);
     }
 
+    /// <summary>
+    /// L'iPhone renvoie parfois le morceau depuis son début quand le PC rejoint la lecture : silence tant que
+    /// les blocs sont déjà passés, puis reprise au bon échantillon, sans recalage progressif.
+    /// </summary>
+    [Fact]
+    public void Reprise_au_bon_endroit_apres_un_renvoi_depuis_le_debut()
+    {
+        using var clock = ClockWithOffset();
+        var p = new AudioPlayer("t", Sr, 2, 0, autoStart: false, ptp: clock);
+        const int joinAt = 60 * Sr; // on rejoint le morceau à 60 s
+        var localStart = MonotonicClock.NowNs;
+        p.SetAnchor(ClockId, joinAt, localStart + OffsetNs);
+        p.StartAt(joinAt);
+
+        var buf = new float[441 * 2];
+        var sent = 0;
+        double? firstErrMs = null;
+        var sawCatchUp = false;
+        for (var block = 0; block < 700 && firstErrMs is null; block++) // blocs de 10 ms
+        {
+            for (var k = 0; k < 14; k++, sent += 352) // ≈ 11 fois le temps réel
+            {
+                var frame = new float[352 * 2];
+                for (var i = 0; i < 352; i++) frame[i * 2] = frame[i * 2 + 1] = (sent + i) / 1e6f;
+                p.Enqueue((uint)sent, frame);
+            }
+            if (p.CatchUpSeconds is { } left) { sawCatchUp = true; Assert.InRange(left, 0, 60.1); }
+            p.Render(buf, 441, localStart + block * 10_000_000L);
+            if (buf[0] != 0) firstErrMs = (buf[0] * 1e6 - joinAt - block * 441) * 1000 / Sr;
+        }
+        Assert.True(sawCatchUp);
+        Assert.NotNull(firstErrMs);
+        Assert.InRange(firstErrMs.Value, -0.6, 0.6);
+        Assert.Null(p.CatchUpSeconds);
+    }
+
+    /// <summary>Lecteur calé, tampon de 20 s : chaque trame vaut <paramref name="value"/> et porte un numéro de séquence.</summary>
+    private static void Send(AudioPlayer p, uint rtp, int seq, int count, float value)
+    {
+        for (var i = 0; i < count; i++)
+        {
+            var frame = new float[352 * 2];
+            Array.Fill(frame, value);
+            p.Enqueue((uint)(rtp + i * 352), frame, (seq + i) & 0xFFFFFF);
+        }
+    }
+
+    /// <summary>
+    /// Remplacement de la suite (FLUSHBUFFERED avec flushFromSeq), comme le 25/12/2026 à 22:43:35 : l'app jetait
+    /// tout et restait muette ~14 s. Ce qui précède doit être joué, puis la nouvelle suite, sans trou.
+    /// </summary>
+    [Theory]
+    [InlineData(14_057_059)]
+    [InlineData(0xFFFFFF - 300)] // le numéro de séquence reboucle dans l'intervalle
+    public void Remplacement_de_la_suite_sans_silence(int fromSeq)
+    {
+        using var clock = ClockWithOffset();
+        var p = new AudioPlayer("t", Sr, 2, 0, autoStart: false, ptp: clock);
+        const uint start = 3_632_000_000;
+        const int before = 400, replaced = 1000, unread = 200; // trames
+        const uint fromTs = start + before * 352;
+        var until = (fromSeq + replaced + unread) & 0xFFFFFF;
+        Send(p, start, fromSeq - before, before, 0.1f);
+        Send(p, fromTs, fromSeq, replaced, 0.2f);
+        var t0 = MonotonicClock.NowNs;
+        p.SetAnchor(ClockId, start, t0 + OffsetNs);
+        p.StartAt(start);
+        var buf = new float[441 * 2];
+        for (var b = 0; b < 100; b++) p.Render(buf, 441, t0 + b * 10_000_000L);
+
+        p.FlushSequences(fromSeq, until, (uint)(fromTs + (replaced + unread) * 352));
+        Send(p, fromTs + replaced * 352, fromSeq + replaced, unread, 0.3f); // annulés, mais encore dans le tuyau
+        Send(p, fromTs, until, 600, 0.4f);                                   // nouvelle suite
+
+        var heard = new List<float>();
+        for (var b = 100; b < 700; b++)
+        {
+            p.Render(buf, 441, t0 + b * 10_000_000L);
+            for (var i = 0; i < 441; i++) heard.Add(buf[2 * i]);
+        }
+        Assert.DoesNotContain(0f, heard);
+        Assert.Equal([0.1f, 0.4f], heard.Distinct());
+        Assert.InRange(heard.IndexOf(0.4f) + 100 * 441, before * 352 - 30, before * 352 + 30);
+    }
+
+    /// <summary>Changement de morceau : le début du nouveau, reçu avant l'ancre, ne doit pas être jeté.</summary>
+    [Fact]
+    public void Changement_de_morceau_garde_le_debut_du_nouveau()
+    {
+        using var clock = ClockWithOffset();
+        var p = new AudioPlayer("t", Sr, 2, 0, autoStart: false, ptp: clock);
+        var t0 = MonotonicClock.NowNs;
+        Send(p, 3_634_000_000, 14_064_000, 1000, 0.1f);
+        p.SetAnchor(ClockId, 3_634_000_000, t0 + OffsetNs);
+        p.StartAt(3_634_000_000);
+        var buf = new float[441 * 2];
+        p.Render(buf, 441, t0);
+        Assert.Equal(0.1f, buf[0]);
+
+        p.Pause();
+        p.FlushSequences(null, 14_069_397, 3_639_243_738);
+        Send(p, 3_634_352_000, 14_065_000, 50, 0.3f);  // ancien morceau, annulé
+        Send(p, 1_983_100_000, 14_069_397, 500, 0.4f); // nouveau morceau, avant son ancre
+        var t1 = t0 + 1_000_000_000;
+        p.SetAnchor(ClockId, 1_983_100_000, t1 + OffsetNs);
+        p.StartAt(1_983_100_000);
+        p.Render(buf, 441, t1);
+        Assert.Equal(0.4f, buf[0]);
+    }
+
     [Fact]
     public void Gros_ecart_recale_immediatement()
     {
