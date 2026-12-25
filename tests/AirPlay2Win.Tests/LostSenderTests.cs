@@ -17,7 +17,7 @@ public class LostSenderTests
     [InlineData(false)]  // fermeture normale
     public async Task Emetteur_perdu_distingue_d_une_fermeture_normale(bool abort)
     {
-        var port = abort ? 17020 : 17021;
+        var port = abort ? 17040 : 17041; // 17000 à 17030 : PairingIntegrationTests, lancés en parallèle
         var released = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var server = new RtspServer(port, (conn, _) =>
         {
