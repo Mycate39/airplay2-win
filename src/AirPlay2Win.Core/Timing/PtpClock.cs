@@ -34,10 +34,14 @@ public sealed class PtpClock : IDisposable
             Paired++;
         }
 
-        public static void Trim<T>(Dictionary<ushort, T> d)
+        /// <summary>
+        /// Oublie les messages dont le pendant s'est perdu, d'après leur numéro de séquence (qui reboucle).
+        /// Ne pas se fier à l'ordre d'énumération du dictionnaire : après des suppressions, le dernier ajouté
+        /// peut sortir en premier, et le supprimer empêchait définitivement tout appariement.
+        /// </summary>
+        public static void Trim<T>(Dictionary<ushort, T> d, ushort current)
         {
-            if (d.Count <= 16) return;
-            foreach (var k in d.Keys.Take(d.Count - 16).ToList()) d.Remove(k);
+            foreach (var k in d.Keys.Where(k => Math.Abs((int)unchecked((short)(current - k))) > 16).ToList()) d.Remove(k);
         }
     }
 
@@ -136,7 +140,7 @@ public sealed class PtpClock : IDisposable
                         else
                         {
                             state.PendingSyncs[m.SequenceId] = (rxNs, m.CorrectionNs);
-                            ClockState.Trim(state.PendingSyncs);
+                            ClockState.Trim(state.PendingSyncs, m.SequenceId);
                         }
                     }
                     else if (m.TimestampNs is { } origin)
@@ -153,7 +157,7 @@ public sealed class PtpClock : IDisposable
                     else
                     {
                         state.PendingFollowUps[m.SequenceId] = (precise, m.CorrectionNs); // Follow_Up traité avant son Sync
-                        ClockState.Trim(state.PendingFollowUps);
+                        ClockState.Trim(state.PendingFollowUps, m.SequenceId);
                     }
                     break;
 

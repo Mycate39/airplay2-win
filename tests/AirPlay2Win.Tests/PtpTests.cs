@@ -103,6 +103,33 @@ public class PtpTests
         Assert.False(clock.TryGetOffset(0x999, out _));
     }
 
+    [Theory]
+    [InlineData(PtpMessageType.FollowUp)]
+    [InlineData(PtpMessageType.Sync)]
+    public void Des_messages_perdus_n_arretent_jamais_les_mesures(PtpMessageType lost)
+    {
+        // Pertes Wi-Fi : un message sur quatre manque pendant un moment, puis tout arrive.
+        // Le numéro de séquence reboucle (65535 → 0) au passage.
+        using var clock = new PtpClock();
+        var from = new IPEndPoint(IPAddress.Loopback, 320);
+        const ulong id = 0x77;
+        const int count = 400, lossy = 200;
+        var now = MonotonicClock.NowNs;
+        for (var i = 0; i < count; i++)
+        {
+            var seq = unchecked((ushort)(65400 + i));
+            var rx = now - (count - i) * 125_000_000L;
+            var drop = i < lossy && i % 4 == 0;
+            if (!(drop && lost == PtpMessageType.Sync))
+                clock.Handle(Build(PtpMessageType.Sync, id, seq, 0, twoStep: true), rx, from);
+            if (!(drop && lost == PtpMessageType.FollowUp))
+                clock.Handle(Build(PtpMessageType.FollowUp, id, seq, rx + 3_000_000_000), rx + 1000, from);
+        }
+        Assert.Contains($" {count - lossy / 4} mesures", clock.DescribeClock(id));
+        Assert.True(clock.TryGetOffset(id, out var off));
+        Assert.Equal(3_000_000_000, off);
+    }
+
     [Fact]
     public void Follow_Up_traite_avant_son_Sync_est_quand_meme_apparie()
     {
