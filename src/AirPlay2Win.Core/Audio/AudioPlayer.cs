@@ -20,6 +20,8 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
 {
     private const double HardThresholdSeconds = 0.015;
     private const double WaitAnchorMaxSeconds = 1.5;
+    private const double SettleSeconds = 0.3;
+    private const double SettleThresholdSeconds = 0.002;
     private const double DeadBandSeconds = 0.0005;
 
     private readonly object _lock = new();
@@ -29,7 +31,7 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
     private readonly int _startThresholdFrames;
     private readonly bool _autoStart;
     private readonly PtpClock? _ptp;
-    private WasapiRenderer? _renderer;
+    private OutputFollower? _output;
 
     private long _lastExtended = -1;
     private long _playPosition = -1;
@@ -43,6 +45,7 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
     private long _anchorRtp;
     private long _anchorNetworkNs;
     private bool _synced;
+    private int _settleFrames; // > 0 : trames restantes avant le recalage fin qui suit un changement de sortie
     private bool _warnedNoClock;
 
     // statistiques
@@ -70,13 +73,27 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
 
     public void Open(string? deviceId, double extraLatencyMs)
     {
-        _renderer = new WasapiRenderer(_tag, this, deviceId, extraLatencyMs);
+        if (deviceId is { Length: > 0 } && WasapiRenderer.ResolveDeviceId(deviceId) != deviceId)
+            Log.Warn(_tag, "Sortie choisie indisponible : sortie par défaut utilisée");
+        _output = new OutputFollower(_tag, () => WasapiRenderer.ResolveDeviceId(deviceId),
+            (id, latency) => new WasapiRenderer(_tag, this, id, latency), Resync, extraLatencyMs);
+        _output.StartWatching();
+    }
+
+    /// <summary>Changement de sortie : la position est recalculée sur l'horloge PTP au prochain bloc.</summary>
+    internal void Resync()
+    {
+        lock (_lock)
+        {
+            _synced = false;
+            _settleFrames = (int)(SettleSeconds * SampleRate);
+        }
     }
 
     public double ExtraLatencyMs
     {
-        get => _renderer?.ExtraLatencyMs ?? 0;
-        set { if (_renderer is not null) _renderer.ExtraLatencyMs = value; }
+        get => _output?.ExtraLatencyMs ?? 0;
+        set { if (_output is not null) _output.ExtraLatencyMs = value; }
     }
 
     // ───────────────────────────── volume ─────────────────────────────
@@ -293,6 +310,14 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
                         _synced = true;
                         Log.Info(_tag, $"Lecture calée sur l'horloge PTP {_anchorClock:X16} (rtp {_playPosition})");
                     }
+                    else if (_settleFrames > 0 && (_settleFrames -= frames) <= 0
+                             && Math.Abs(_playPosition - desired) > SettleThresholdSeconds * SampleRate)
+                    {
+                        // La position d'une sortie qui vient de démarrer est imprécise (~10 ms) : une fois
+                        // stable, on se recale d'un coup plutôt qu'en plusieurs secondes.
+                        _playPosition = (long)Math.Round(desired);
+                        _hardResyncs++;
+                    }
                     var err = _playPosition - desired; // > 0 : en avance (on joue trop tôt)
                     TrackError(err);
                     var hard = HardThresholdSeconds * SampleRate;
@@ -404,7 +429,7 @@ public sealed class AudioPlayer : IScheduledSampleSource, IDisposable
 
     public void Dispose()
     {
-        _renderer?.Dispose();
-        _renderer = null;
+        _output?.Dispose();
+        _output = null;
     }
 }

@@ -22,7 +22,7 @@ public interface IScheduledSampleSource
 ///   entendu(n) = qpc(position) + (n − position) / fréquence + latence supplémentaire réglable.
 /// La latence supplémentaire couvre ce que Windows ne voit pas (HDMI, TV, ampli, Bluetooth).
 /// </summary>
-public sealed class WasapiRenderer : IDisposable
+public sealed class WasapiRenderer : IAudioOutput
 {
     private readonly string _tag;
     private readonly IScheduledSampleSource _source;
@@ -36,6 +36,7 @@ public sealed class WasapiRenderer : IDisposable
     private readonly int _channels;
     private readonly int _sampleRate;
     private volatile bool _running = true;
+    private volatile bool _failed;
     private long _framesWritten;
 
     /// <summary>Latence ajoutée après WASAPI (ms) : à calibrer à l'oreille pour HDMI/Bluetooth.</summary>
@@ -43,29 +44,32 @@ public sealed class WasapiRenderer : IDisposable
 
     public string DeviceName => _device.FriendlyName;
 
+    public string DeviceId { get; }
+
+    public bool Failed => _failed;
+
     /// <summary>
     /// Sortie choisie dans les réglages, ou sortie par défaut de Windows si elle n'est pas disponible
     /// (écran éteint, casque débranché) : mieux vaut jouer ailleurs que ne rien jouer.
+    /// La sortie par défaut tient compte du réglage par application du Mélangeur de volume.
     /// </summary>
-    private static MMDevice OpenDevice(MMDeviceEnumerator enumerator, string? deviceId, string tag)
+    public static string ResolveDeviceId(string? chosenId)
     {
-        if (deviceId is { Length: > 0 })
+        using var enumerator = new MMDeviceEnumerator();
+        if (chosenId is { Length: > 0 })
         {
             try
             {
-                var d = enumerator.GetDevice(deviceId);
-                if (d.State == DeviceState.Active) return d;
-                Log.Warn(tag, $"Sortie « {d.FriendlyName} » indisponible ({d.State}) : sortie par défaut utilisée");
+                using var chosen = enumerator.GetDevice(chosenId);
+                if (chosen.State == DeviceState.Active) return chosen.ID;
             }
-            catch (Exception ex)
-            {
-                Log.Warn(tag, $"Sortie {deviceId} introuvable ({ex.Message}) : sortie par défaut utilisée");
-            }
+            catch (COMException) { } // périphérique inconnu de Windows
         }
-        return enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+        using var def = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+        return def.ID;
     }
 
-    public WasapiRenderer(string tag, IScheduledSampleSource source, string? deviceId, double extraLatencyMs)
+    public WasapiRenderer(string tag, IScheduledSampleSource source, string deviceId, double extraLatencyMs)
     {
         _tag = tag;
         _source = source;
@@ -74,7 +78,8 @@ public sealed class WasapiRenderer : IDisposable
         _sampleRate = source.WaveFormat.SampleRate;
 
         using var enumerator = new MMDeviceEnumerator();
-        _device = OpenDevice(enumerator, deviceId, tag);
+        _device = enumerator.GetDevice(deviceId);
+        DeviceId = deviceId;
         _client = _device.AudioClient;
 
         const long bufferDuration100ns = 40 * 10_000; // 40 ms
@@ -105,13 +110,16 @@ public sealed class WasapiRenderer : IDisposable
             _client.Start();
             while (_running)
             {
-                if (!_event.WaitOne(200)) continue;
+                // Sans événement depuis 200 ms, Fill() lève une exception si le périphérique a disparu.
+                _event.WaitOne(200);
+                if (!_running) break;
                 Fill(temp);
             }
         }
         catch (Exception ex) when (_running)
         {
-            Log.Error(_tag, "Sortie audio interrompue (périphérique débranché ?)", ex);
+            Log.Warn(_tag, $"Sortie audio interrompue (périphérique débranché ?) : {ex.Message}");
+            _failed = true;
         }
         finally
         {

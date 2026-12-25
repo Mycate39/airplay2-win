@@ -159,6 +159,24 @@ public class SyncPlaybackTests
     }
 
     [Fact]
+    public void Changement_de_sortie_recale_un_petit_ecart_en_moins_d_une_demi_seconde()
+    {
+        using var clock = ClockWithOffset();
+        var p = PlayerWithAudio(clock, 0, 5);
+        var start = MonotonicClock.NowNs;
+        p.SetAnchor(ClockId, 0, start + OffsetNs);
+        p.StartAt(0);
+        var buf = new float[441 * 2];
+        p.Render(buf, 441, start);
+
+        p.Resync();
+        // Premier bloc horodaté 10 ms trop tôt par la nouvelle sortie, puis horodatage juste.
+        p.Render(buf, 441, start + 990_000_000);
+        for (var i = 1; i < 50; i++) p.Render(buf, 441, start + 1_000_000_000 + i * 10_000_000L);
+        Assert.Equal(1.49 * Sr, buf[0] * 1e6, 45.0); // < 1 ms
+    }
+
+    [Fact]
     public void Sans_horloge_PTP_retombe_sur_la_lecture_locale()
     {
         using var empty = new PtpClock();
