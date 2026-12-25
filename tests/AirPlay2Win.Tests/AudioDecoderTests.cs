@@ -64,6 +64,23 @@ public class AudioDecoderTests
         Assert.InRange(f, 430, 450);
     }
 
+    [MediaFoundationTheory]
+    [InlineData(0)]  // paquet vide, envoyé par l'iPhone autour d'un FLUSHBUFFERED
+    [InlineData(40)] // paquet corrompu
+    public void Aac_un_paquet_vide_ou_corrompu_ne_bloque_pas_la_suite(int badLength)
+    {
+        var (extra, packets) = Load("aac_lc_sine440.txt");
+        using var dec = MfAudioDecoder.CreateAac(extra[..2], 44100, 2);
+        var bad = Enumerable.Repeat((byte)0xFF, badLength).ToArray();
+        try { Assert.Empty(dec.Decode(bad, 1024)); }
+        catch (System.Runtime.InteropServices.COMException) when (badLength > 0) { }
+
+        var pcm = new List<float>();
+        foreach (var p in packets) pcm.AddRange(dec.Decode(p, 1024));
+        Assert.InRange(pcm.Count / 2, 18000, 24500);
+        Assert.InRange(ZeroCrossingFrequency(pcm.Skip(2048 * 2).ToArray(), 2, 44100), 430, 450);
+    }
+
     [MediaFoundationFact]
     public void Decodeurs_creables_avec_la_config_AirPlay()
     {

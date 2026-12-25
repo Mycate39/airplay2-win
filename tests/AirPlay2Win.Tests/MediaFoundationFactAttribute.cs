@@ -8,7 +8,7 @@ namespace AirPlay2Win.Tests;
 /// </summary>
 public sealed class MediaFoundationFactAttribute : FactAttribute
 {
-    private static readonly Lazy<string?> Unavailable = new(() =>
+    internal static readonly Lazy<string?> Unavailable = new(() =>
     {
         try
         {
@@ -26,4 +26,10 @@ public sealed class MediaFoundationFactAttribute : FactAttribute
     {
         if (Unavailable.Value is { } reason) Skip = reason;
     }
+}
+
+/// <summary>Équivalent de <see cref="MediaFoundationFactAttribute"/> pour les tests paramétrés.</summary>
+public sealed class MediaFoundationTheoryAttribute : TheoryAttribute
+{
+    public MediaFoundationTheoryAttribute() => Skip = MediaFoundationFactAttribute.Unavailable.Value;
 }

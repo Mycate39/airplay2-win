@@ -125,8 +125,26 @@ public sealed class MfAudioDecoder : IDisposable
         return new MfAudioDecoder(mft, sampleRate, channels, $"AAC {sampleRate} Hz {channels} canaux");
     }
 
-    /// <summary>Décode une trame compressée ; renvoie les échantillons float entrelacés produits (parfois aucun).</summary>
+    /// <summary>
+    /// Décode une trame compressée ; renvoie les échantillons float entrelacés produits (parfois aucun).
+    /// Une trame vide est ignorée. Après une erreur, le MFT est vidé : sinon il garde la trame fautive et
+    /// refuse toutes les suivantes (MF_E_NOTACCEPTING), donc plus aucun son jusqu'au prochain SETUP.
+    /// </summary>
     public float[] Decode(ReadOnlySpan<byte> frame, int samplesPerFrame)
+    {
+        if (frame.IsEmpty) return [];
+        try
+        {
+            return DecodeFrame(frame, samplesPerFrame);
+        }
+        catch (COMException)
+        {
+            Flush();
+            throw;
+        }
+    }
+
+    private float[] DecodeFrame(ReadOnlySpan<byte> frame, int samplesPerFrame)
     {
         var sample = MediaFoundationApi.CreateSample();
         var buffer = MediaFoundationApi.CreateMemoryBuffer(frame.Length);
